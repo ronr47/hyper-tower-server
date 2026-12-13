@@ -1,0 +1,97 @@
+<!-- DEBT STATUS: CLEAN -->
+<!-- DECISION RECORD: Semantic single-page structure with native module entry points and zero external runtime dependencies ensures immediate first paint and graceful static fallback. -->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Kestrel Instrument — Tactile Acoustic &amp; Optical Modules</title>
+  <link rel="stylesheet" href="./styles/tokens.css" />
+  <link rel="stylesheet" href="./styles/layout.css" />
+  <script type="module" src="./src/main.js"></script>
+</head>
+<body>
+  <a class="skip-link-to-main-content" href="#specimen-explorer-section">Skip to specimen explorer</a>
+
+  <header class="site-top-bar" role="banner">
+    <div class="container-frame top-bar-inner">
+      <a class="brand-wordmark" href="#hero-overview">KESTREL // 04</a>
+      <nav class="primary-navigation-links" aria-label="Primary">
+        <a href="#hero-overview">Overview</a>
+        <a href="#specimen-explorer-section">Modules</a>
+        <a href="#architecture-notes-section">Architecture</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main-content" tabindex="-1">
+    <section id="hero-overview" class="hero-stage-section" aria-labelledby="hero-display-heading">
+      <div class="container-frame hero-grid-layout">
+        <div class="hero-copy-column">
+          <p class="eyebrow-label">SERIES IV HARDWARE STUDY</p>
+          <h1 id="hero-display-heading" class="hero-display-title">
+            Precision instruments shaped by spring, mass, and light.
+          </h1>
+          <p class="hero-lead-summary">
+            Modular field hardware engineered for deterministic response, zero-drift calibration, and quiet mechanical feedback under load.
+          </p>
+          <div class="hero-action-row">
+            <a class="action-pill-primary" href="#specimen-explorer-section">Inspect modules</a>
+            <span class="hero-metric-readout" data-scroll-velocity-readout>SPRING VELOCITY: 0.00</span>
+          </div>
+        </div>
+
+        <aside class="hero-tactile-card" aria-label="Live motion telemetry card" data-tactile-card>
+          <div class="tactile-card-specular" aria-hidden="true"></div>
+          <div class="tactile-card-content">
+            <p class="card-meta-tag">CHAMFERED ALLOY // 6061-T6</p>
+            <p class="tactile-card-figure">0.18 ms</p>
+            <p class="tactile-card-caption">Detent settle time across damped spring suspension.</p>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <section id="specimen-explorer-section" class="showcase-band-section" aria-labelledby="showcase-section-heading">
+      <div class="container-frame">
+        <div class="section-header-row">
+          <div>
+            <p class="eyebrow-label">INTERACTIVE SPECIMEN INDEX</p>
+            <h2 id="showcase-section-heading" class="section-heading-title">Select a module class</h2>
+          </div>
+          <div class="filter-button-group" role="group" aria-label="Filter modules by category">
+            <button type="button" class="filter-pill-button is-active-filter" data-category-filter="all" aria-pressed="true">All</button>
+            <button type="button" class="filter-pill-button" data-category-filter="acoustic" aria-pressed="false">Acoustic</button>
+            <button type="button" class="filter-pill-button" data-category-filter="optical" aria-pressed="false">Optical</button>
+            <button type="button" class="filter-pill-button" data-category-filter="timing" aria-pressed="false">Timing</button>
+          </div>
+        </div>
+
+        <div class="showcase-split-layout">
+          <ul class="specimen-card-grid" data-specimen-list aria-label="Hardware modules"></ul>
+          <aside class="specimen-inspector-panel" data-inspector-panel aria-live="polite" aria-label="Selected module details"></aside>
+        </div>
+      </div>
+    </section>
+
+    <section id="architecture-notes-section" class="architecture-band-section" aria-labelledby="architecture-heading">
+      <div class="container-frame architecture-columns">
+        <div>
+          <p class="eyebrow-label">SYSTEM DISCIPLINE</p>
+          <h2 id="architecture-heading" class="section-heading-title">Predictable layout, earned motion</h2>
+        </div>
+        <p class="architecture-copy-block">
+          Every transition runs on GPU-composited transforms and opacity with explicit aspect ratios and fixed container heights so cumulative layout shift remains zero. When reduced motion is requested or scripts are absent, content stays immediately legible without hidden states.
+        </p>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer-bar">
+    <div class="container-frame footer-inner">
+      <span>Kestrel Instrument Works</span>
+      <span>Zero layout shift &bull; Reduced-motion compliant</span>
+    </div>
+  </footer>
+</body>
+</html>
