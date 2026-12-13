@@ -19,6 +19,10 @@ case "$cmd" in
     echo "STAGE=$STAGE"
     ls -1 "$BIN" 2>/dev/null || true
     ;;
+  fortress)
+    "$BIN/host_fortress" "${1:---audit}"
+    "$BIN/sovereign_shield" --shield
+    ;;
   shield)
     "$BIN/sovereign_shield" --shield
     ;;
@@ -64,7 +68,8 @@ case "$cmd" in
     done
     "$CARGO_BIN" +1.96.1 build --release -p sovereign_shield --manifest-path "$HTS/Cargo.toml"
     cp "$HTS/target/release/sovereign_shield" "$BIN/sovereign_shield"
-    echo "[BUILT:RS] $BIN/sovereign_shield"
+    cp "$HTS/target/release/host_fortress" "$BIN/host_fortress"
+    echo "[BUILT:RS] $BIN/sovereign_shield & $BIN/host_fortress"
     ;;
   pulse)
     "$BIN/arena_pulse" "${1:-2}" "${2:-100}"
@@ -143,7 +148,7 @@ case "$cmd" in
     command r2 "$@"
     ;;
   *)
-    echo "Usage: hts_ctl {status|shield|seal|perimeter|scrub|hud|blast|dma|forge|sovereign-build|pulse|sweep|ring|proto|shm|release-build|linum-check|limbo-check|limbo-test|limbo-bench|vmm-bench|beast-info|r2} [args...]"
+    echo "Usage: hts_ctl {status|fortress|shield|seal|perimeter|scrub|hud|blast|dma|forge|sovereign-build|pulse|sweep|ring|proto|shm|release-build|linum-check|limbo-check|limbo-test|limbo-bench|vmm-bench|beast-info|r2} [args...]"
     exit 1
     ;;
 esac
