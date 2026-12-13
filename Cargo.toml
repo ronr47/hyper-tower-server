@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "tools/sovereign/sovereign_shield",
     "sandboxes/my_project",
     "sandboxes/native_high_performance",
     "sandboxes/native_metrics",

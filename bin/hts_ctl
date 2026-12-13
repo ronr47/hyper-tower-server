@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+HTS="/home/ron/src/linum/hyper-tower-server"
+BIN="$HTS/bin"
+STAGE="$HTS/sandboxes/vortex_recovered"
+LINUM_SRC="/home/ron/src/linum"
+LINUM_ENGINE_MANIFEST="/home/ron/archives/R2_RECOVERY_RAW/sda8_linum_engine/Cargo.toml"
+LIMBO_RUNTIME_DIR="$LINUM_SRC/limbo_costnet_runtime"
+BEAST_DIR="/home/ron/beast"
+CARGO_BIN="${CARGO_BIN:-$HOME/.cargo/bin/cargo}"
+
+cmd="${1:-status}"
+shift 2>/dev/null || true
+
+case "$cmd" in
+  status)
+    echo "HTS_ROOT=$HTS"
+    echo "STAGE=$STAGE"
+    ls -1 "$BIN" 2>/dev/null || true
+    ;;
+  shield)
+    "$BIN/sovereign_shield" --shield
+    ;;
+  seal)
+    "$BIN/sovereign_shield" --seal
+    ;;
+  perimeter)
+    "$BIN/sovereign_shield" --perimeter
+    ;;
+  scrub)
+    "$BIN/sovereign_shield" --scrub
+    ;;
+  hud)
+    "$BIN/silicon_hud" "${1:-5}"
+    ;;
+  blast)
+    if [ -z "${1:-}" ]; then
+      echo "Usage: hts_ctl blast <file_path>"
+      exit 1
+    fi
+    "$BIN/nvme_blast" "$1"
+    ;;
+  dma)
+    if [ -z "${1:-}" ]; then
+      echo "Usage: hts_ctl dma <file_path> [max_mb]"
+      exit 1
+    fi
+    "$BIN/uring_dma_forge" "$1" "${2:-}"
+    ;;
+  forge)
+    count="${1:-50000000}"
+    "$BIN/shm_ring_forge" --produce "$count" 0 &
+    "$BIN/shm_ring_forge" --consume "$count" 2
+    wait
+    "$BIN/shm_ring_forge" --unlink
+    ;;
+  sovereign-build)
+    for src in "$HTS/tools/sovereign/"*.c; do
+      [ -f "$src" ] || continue
+      out="$BIN/$(basename "${src%.c}")"
+      gcc -O3 -march=native -flto -Wall -Wextra "$src" -o "$out" -lrt -lpthread
+      echo "[BUILT:C ] $out"
+    done
+    "$CARGO_BIN" +1.96.1 build --release -p sovereign_shield --manifest-path "$HTS/Cargo.toml"
+    cp "$HTS/target/release/sovereign_shield" "$BIN/sovereign_shield"
+    echo "[BUILT:RS] $BIN/sovereign_shield"
+    ;;
+  pulse)
+    "$BIN/arena_pulse" "${1:-2}" "${2:-100}"
+    ;;
+  sweep)
+    if [ ! -x "$BIN/shard_sweep" ]; then
+      echo "shard_sweep binary not present at $BIN/shard_sweep"
+      exit 1
+    fi
+    "$BIN/shard_sweep" "${1:-$STAGE}" "${2:-4}" "${3:-256}"
+    ;;
+  ring)
+    "$BIN/arena_ring_probe"
+    ;;
+  proto)
+    "$BIN/proto_scan"
+    ;;
+  shm)
+    "$BIN/shm_arena_bridge" "${1:-inspect}" "${2:-4}"
+    ;;
+  release-build)
+    "$CARGO_BIN" +1.96.1 build --release --manifest-path "$HTS/Cargo.toml" "$@"
+    find "$HTS/target/release" -maxdepth 1 -type f -executable -ls 2>/dev/null || true
+    ;;
+  linum-check)
+    if [ -f "$LINUM_ENGINE_MANIFEST" ]; then
+      "$CARGO_BIN" check --manifest-path "$LINUM_ENGINE_MANIFEST"
+    fi
+    ls -la "$LINUM_SRC/vmm_direct_io_fault_benchmark" "$LINUM_SRC/vmm_nvme_direct_benchmark" "$LINUM_SRC/vmm_page_fault_benchmark" 2>/dev/null || true
+    ;;
+  limbo-check)
+    if [ -f "$LIMBO_RUNTIME_DIR/Cargo.toml" ]; then
+      "$CARGO_BIN" +1.96.1 check --manifest-path "$LIMBO_RUNTIME_DIR/Cargo.toml" --tests
+    else
+      echo "limbo_costnet_runtime Cargo.toml not found at $LIMBO_RUNTIME_DIR"
+      exit 1
+    fi
+    ;;
+  limbo-test)
+    if [ -f "$LIMBO_RUNTIME_DIR/Cargo.toml" ]; then
+      "$CARGO_BIN" +1.96.1 test --manifest-path "$LIMBO_RUNTIME_DIR/Cargo.toml" --test test_inference -- --nocapture
+    else
+      echo "limbo_costnet_runtime Cargo.toml not found at $LIMBO_RUNTIME_DIR"
+      exit 1
+    fi
+    ;;
+  limbo-bench)
+    if [ -f "$LIMBO_RUNTIME_DIR/Cargo.toml" ]; then
+      "$CARGO_BIN" +1.96.1 bench --manifest-path "$LIMBO_RUNTIME_DIR/Cargo.toml" --bench costnet_bench -- --quick
+    else
+      echo "limbo_costnet_runtime Cargo.toml not found at $LIMBO_RUNTIME_DIR"
+      exit 1
+    fi
+    ;;
+  vmm-bench)
+    NVME_TMP="/tmp/hts_nvme_bench.bin"
+    trap 'rm -f "$NVME_TMP"' EXIT
+    for vmm_bin in \
+      "$LINUM_SRC/vmm_page_fault_benchmark" \
+      "$LINUM_SRC/vmm_direct_io_fault_benchmark"; do
+      if [ -x "$vmm_bin" ]; then
+        echo "=== $(basename "$vmm_bin") ==="
+        "$vmm_bin"
+      fi
+    done
+    if [ -x "$LINUM_SRC/vmm_nvme_direct_benchmark" ]; then
+      echo "=== vmm_nvme_direct_benchmark ==="
+      "$LINUM_SRC/vmm_nvme_direct_benchmark" "$NVME_TMP"
+    fi
+    ;;
+  beast-info)
+    ls -lh "$BEAST_DIR/Makefile" "$BEAST_DIR/boot" "$BEAST_DIR/kernel" 2>/dev/null || true
+    command -v qemu-system-i386 || true
+    ;;
+  r2)
+    command r2 "$@"
+    ;;
+  *)
+    echo "Usage: hts_ctl {status|shield|seal|perimeter|scrub|hud|blast|dma|forge|sovereign-build|pulse|sweep|ring|proto|shm|release-build|linum-check|limbo-check|limbo-test|limbo-bench|vmm-bench|beast-info|r2} [args...]"
+    exit 1
+    ;;
+esac

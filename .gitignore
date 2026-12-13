@@ -10,3 +10,8 @@ target/
 # Private keys & node secrets
 configuration_keys/*private*
 configuration_keys/phone.conf
+.bastion.seal
+
+# Compiled sovereign binaries (rebuilt via hts_ctl sovereign-build)
+bin/*
+!bin/hts_ctl
