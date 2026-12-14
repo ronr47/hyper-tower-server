@@ -19,3 +19,4 @@ bin/*
 # Local cache of ht-qbuild
 .ht-qbuild.ledger
 .ht-qbuild.tmp
+.qoracle.ground
