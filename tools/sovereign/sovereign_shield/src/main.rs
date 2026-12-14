@@ -129,12 +129,19 @@ fn cmd_verify() -> ExitCode {
     }
 }
 
+/// True for `<virtualenv>/lib/python3.x/site-packages`, which holds only installed packages.
+/// Python marks the top folder of a virtualenv with `pyvenv.cfg`; a name alone proves nothing.
+fn is_virtualenv_packages(dir: &Path) -> bool {
+    dir.ends_with("site-packages")
+        && dir.ancestors().nth(3).is_some_and(|top| top.join("pyvenv.cfg").is_file())
+}
+
 fn walk_scrub(dir: &Path, sigs: &[(&str, Vec<u8>)], hits: &mut usize) {
     let Ok(entries) = fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let path = entry.path();
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
-        if name == ".git" || name == "target" || name == ".bastion.seal" || name == "configuration_keys" || name == "bin" || name == ".venv-pqc" || name == ".venv" || name == "venv" {
+        if name == ".git" || name == "target" || name == ".bastion.seal" || name == "configuration_keys" || name == "bin" {
             continue;
         }
         let Ok(meta) = fs::symlink_metadata(&path) else { continue };
@@ -142,6 +149,10 @@ fn walk_scrub(dir: &Path, sigs: &[(&str, Vec<u8>)], hits: &mut usize) {
             continue;
         }
         if meta.is_dir() {
+            if is_virtualenv_packages(&path) {
+                eprintln!("[SCRUBBER-RS] Skipped installed packages: {}", path.display());
+                continue;
+            }
             walk_scrub(&path, sigs, hits);
         } else if meta.is_file() && meta.len() > 0 && meta.len() <= 16 * 1024 * 1024 {
             if let Ok(bytes) = fs::read(&path) {
@@ -271,4 +282,36 @@ eprintln!("Usage: sovereign_shield [--shield|--seal|--verify|--scrub|--perimeter
 ExitCode::FAILURE
 }
 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_installed_packages_of_a_real_virtualenv_are_skipped() {
+        let root = env::temp_dir().join(format!("shield-venv-{}", std::process::id()));
+        let packages = "lib/python3.14/site-packages";
+        let leaks = [
+            // In the virtualenv, but not an installed package.
+            "real/.venv/pip.conf".to_string(),
+            // Only called like one.
+            "app/venv/settings.py".to_string(),
+            "app/.venv-pqc/notes.txt".to_string(),
+            format!("app/venv/{packages}/a.py"),
+            // Skipped: somebody else's code.
+            format!("real/.venv/{packages}/b.py"),
+        ];
+        for leak in &leaks {
+            let path = root.join(leak);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, decode_sig(SIG_AWS)).unwrap();
+        }
+        fs::write(root.join("real/.venv/pyvenv.cfg"), "version = 3.14\n").unwrap();
+
+        let mut hits = 0;
+        walk_scrub(&root, &[("AWS", decode_sig(SIG_AWS))], &mut hits);
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(hits, leaks.len() - 1);
+    }
 }
