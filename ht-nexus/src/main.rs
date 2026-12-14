@@ -1,5 +1,9 @@
+mod jobs;
+mod meters;
 mod signals;
+mod term;
 mod topo;
+mod ui;
 
 use std::env;
 use std::fs;
@@ -111,7 +115,7 @@ fn render_dashboard(topo: &SiliconTopo, ws: &Path) {
     println!();
 
     println!("--------------------------------------------------------------------------------");
-    println!("VERBS      : ht topo | ht build [node] | ht test | ht forge [bin] | ht ram <cmd> | ht beam <host> <bin>");
+    println!("VERBS      : ht ui | ht topo | ht build [node] | ht test | ht forge [bin] | ht ram <cmd> | ht beam <host> <bin>");
 }
 
 /// The command's own exit code, or 128 plus the signal that ended it, as in a shell.
@@ -176,6 +180,13 @@ fn main() -> ExitCode {
             render_dashboard(&topo, &ws);
             ExitCode::SUCCESS
         }
+        "ui" => match ui::run(&ws, &topo.hostname) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("ht: {}", e);
+                ExitCode::FAILURE
+            }
+        },
         "build" => {
             let mut sub_args: Vec<&str> = Vec::new();
             if let Some(target) = args.get(2) {
