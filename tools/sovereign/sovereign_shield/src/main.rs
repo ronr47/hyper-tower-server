@@ -134,7 +134,7 @@ fn walk_scrub(dir: &Path, sigs: &[(&str, Vec<u8>)], hits: &mut usize) {
     for entry in entries.flatten() {
         let path = entry.path();
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
-        if name == ".git" || name == "target" || name == ".bastion.seal" || name == "configuration_keys" || name == "bin" {
+        if name == ".git" || name == "target" || name == ".bastion.seal" || name == "configuration_keys" || name == "bin" || name == ".venv-pqc" || name == ".venv" || name == "venv" {
             continue;
         }
         let Ok(meta) = fs::symlink_metadata(&path) else { continue };
