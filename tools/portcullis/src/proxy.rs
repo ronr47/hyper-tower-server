@@ -462,3 +462,115 @@ pub fn run(gate: Gate, command: &[String]) -> Res<i32> {
     lock(&proxy).gate.log("session_end", json!({"cause": "client closed"}))?;
     Ok(code)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy::Policy;
+    use crate::store::{tests::temp, Store};
+
+    fn proxy(tag: &str) -> Proxy {
+        let store = Store::open(&temp(tag)).unwrap();
+        let policy = Policy::parse("[[rule]]\ntool='a'\naction='allow'\n").unwrap();
+        let mut gate = Gate::new(policy, store, "s".into(), "sess".into()).unwrap();
+        let mut tools = vec![json!({"name": "a"})];
+        gate.store.review_tools("s", &mut tools, &gate.policy, &gate.scan, &mut gate.blocked).unwrap();
+        Proxy { gate, pending: HashMap::new(), server_pending: HashMap::new() }
+    }
+
+    fn done(p: Proxy) {
+        std::fs::remove_dir_all(&p.gate.store.dir).unwrap();
+    }
+
+    fn from_client(p: &mut Proxy, v: Value) -> Out {
+        p.from_client(v.to_string().as_bytes())
+    }
+
+    fn from_server(p: &mut Proxy, v: Value) -> Out {
+        p.from_server(v.to_string().as_bytes())
+    }
+
+    fn call(id: Value, tool: &str) -> Value {
+        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": tool}})
+    }
+
+    fn client(o: Out) -> Value {
+        match o {
+            Out::Client(v) => v,
+            Out::Server(v) => panic!("forwarded to the server: {v}"),
+            Out::Nothing => panic!("no reply"),
+        }
+    }
+
+    #[test]
+    fn only_notifications_may_lack_an_id() {
+        let mut p = proxy("px-note");
+        for method in ["tools/call", "ping", "resources/read", "Notifications/x"] {
+            let out = from_client(&mut p, json!({"jsonrpc": "2.0", "method": method, "params": {"name": "a"}}));
+            assert!(matches!(out, Out::Nothing), "{method}");
+        }
+        let out = from_client(&mut p, json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+        assert!(matches!(out, Out::Server(_)));
+        done(p);
+    }
+
+    #[test]
+    fn refused_calls_are_not_left_in_flight() {
+        let mut p = proxy("px-flight");
+        let r = client(from_client(&mut p, call(json!(1), "b")));
+        assert_eq!(r["result"]["isError"], true);
+        assert!(matches!(from_client(&mut p, call(json!(1), "a")), Out::Server(_)));
+        assert!(client(from_client(&mut p, call(json!(1), "a")))["error"].is_object());
+        // 1 and "1" are different ids.
+        assert!(matches!(from_client(&mut p, call(json!("1"), "a")), Out::Server(_)));
+        done(p);
+    }
+
+    #[test]
+    fn each_request_gets_at_most_one_answer() {
+        let mut p = proxy("px-once");
+        let answer = json!({"jsonrpc": "2.0", "id": 1, "result": {"content": []}});
+        assert!(matches!(from_server(&mut p, answer.clone()), Out::Nothing));
+        from_client(&mut p, call(json!(1), "a"));
+        assert!(matches!(from_server(&mut p, answer.clone()), Out::Client(_)));
+        assert!(matches!(from_server(&mut p, answer.clone()), Out::Nothing));
+        from_client(&mut p, call(json!(1), "a"));
+        from_client(&mut p, json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}}));
+        assert!(matches!(from_server(&mut p, answer), Out::Nothing));
+        done(p);
+    }
+
+    #[test]
+    fn malformed_server_answers_are_withheld() {
+        let mut p = proxy("px-bad");
+        for (i, body) in [
+            json!({}),
+            json!({"result": {}, "error": {}}),
+            json!({"result": "text"}),
+            json!({"result": {"resultType": 7}}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            from_client(&mut p, call(json!(i), "a"));
+            let mut m = json!({"jsonrpc": "2.0", "id": i});
+            m.as_object_mut().unwrap().extend(body.as_object().unwrap().clone());
+            let r = client(from_server(&mut p, m));
+            assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains("[invalid_response]"), "{r}");
+        }
+        for junk in [&b"not json"[..], b"[]", b"\xff", b""] {
+            assert!(matches!(p.from_server(junk), Out::Nothing));
+        }
+        done(p);
+    }
+
+    #[test]
+    fn line_length_limit_is_exact() {
+        let read = |s: &str| read_line(&mut s.as_bytes(), 4).unwrap();
+        assert!(matches!(read(""), Line::Eof));
+        assert!(matches!(read("\n"), Line::Full(l) if l.is_empty()));
+        assert!(matches!(read("1234\n"), Line::Full(l) if l == b"1234"));
+        assert!(matches!(read("1234"), Line::Full(l) if l == b"1234"));
+        assert!(matches!(read("12345\n"), Line::TooLong));
+    }
+}

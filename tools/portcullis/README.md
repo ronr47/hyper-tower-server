@@ -86,5 +86,5 @@ Known limits:
 
 ```sh
 cargo test
-cargo build --release && python3 tests/e2e.py
+cargo build --release && python3 tests/e2e.py && python3 tests/integration.py
 ```
