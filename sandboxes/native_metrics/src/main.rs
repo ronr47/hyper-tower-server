@@ -1,6 +1,11 @@
 // MODE: Deterministic Memory Safety.
 mod http;
 mod metrics;
+// The same file as in the emitter, so the two cannot disagree. Writing is the emitter's side.
+#[allow(dead_code)]
+#[path = "../../../det-topo-evo/src/snapshot.rs"]
+mod snapshot;
+mod topology;
 
 use http::{run_http_server, StackBuf};
 use metrics::AsyncMetricsDaemon;
@@ -37,11 +42,13 @@ async fn main() {
     println!("Async Daemon worker initialized safely onto multi-threaded runtime.");
 
     if serve_mode {
+        // Separate from the packet ring: neither can delay or stop the other.
+        let topology = topology::watch(snapshot::SHM_NAME);
         tokio::select! {
             res = daemon.run_metrics_watcher_loop() => {
                 if let Err(e) = res { eprintln!("[CRITICAL] Daemon loop aborted: {}", e); }
             }
-            res = run_http_server(bind_addr, shared_counter.clone()) => {
+            res = run_http_server(bind_addr, shared_counter.clone(), topology) => {
                 if let Err(e) = res { eprintln!("[CRITICAL] Telemetry HTTP server failed: {}", e); }
             }
         }

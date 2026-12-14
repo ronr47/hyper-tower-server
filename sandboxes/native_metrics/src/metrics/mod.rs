@@ -3,17 +3,21 @@
 
 mod shm;
 
-use shm::VortexShmReader;
+use shm::{SlotRead, VortexShmReader};
 use std::ptr::{self, read_volatile, write_volatile};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 pub const VORTEX_SHM_NAME: &str = "/sovereign_vortex_ring_v1";
-pub const VORTEX_MAGIC: u32 = 0x5652_5431;
+/// "VRT2": slots carry a sequence stamp.
+pub const VORTEX_MAGIC: u32 = 0x5652_5432;
 pub const VORTEX_HEADER_BYTES: usize = 16;
 pub const METRICS_RING_SIZE: u64 = 64 * 1024;
 pub const METRICS_STRIDE: u64 = 32;
 pub const MAX_METRICS_SLOTS: u32 = (METRICS_RING_SIZE / METRICS_STRIDE) as u32;
+
+/// How many polls to wait for a claimed slot before assuming its writer died.
+const MAX_PENDING_POLLS: u32 = 4;
 
 #[derive(Copy, Clone, Debug, Default)]
 #[repr(C, align(8))]
@@ -62,61 +66,94 @@ impl AsyncMetricsDaemon {
         }
     }
 
-    async fn run_shm_watcher_loop(&mut self, name: &str) -> Result<(), &'static str> {
+    /// Opens the ring and returns it with the oldest sequence it still holds.
+    fn attach_shm(name: &str) -> Result<(VortexShmReader, u64), &'static str> {
         let reader = VortexShmReader::open(name, METRICS_STRIDE as usize)
-            .map_err(|_| "FAIL: Unable to open /sovereign_vortex_ring_v1 SHM ring")?;
-
-        let slots = reader.slot_count();
-        if slots == 0 {
-            return Err("FAIL: /sovereign_vortex_ring_v1 has zero slots");
+            .map_err(|_| "FAIL: Unable to open the SHM ring")?;
+        if reader.slot_count() == 0 {
+            return Err("FAIL: the SHM ring has zero slots");
         }
-
-        let initial_head = reader.head();
-        let slots_u64 = slots as u64;
-        let mut last_seq: u64 = initial_head.saturating_sub(initial_head.min(slots_u64));
-
+        let head = reader.head();
+        let seq = head.saturating_sub(reader.slot_count() as u64);
         println!(
             "[+] Attached read-only SHM reader to {} ({} bytes, {} slots, head={}, seq={})",
             name,
             reader.len,
-            slots,
-            initial_head,
-            last_seq
+            reader.slot_count(),
+            head,
+            seq
         );
+        Ok((reader, seq))
+    }
+
+    async fn run_shm_watcher_loop(&mut self, name: &str) -> Result<(), &'static str> {
+        let (mut reader, mut last_seq) = Self::attach_shm(name)?;
+        let mut pending_polls = 0;
+        let mut attach_failed = false;
 
         loop {
+            // Checked before draining, so entries pushed before the swap are still read.
+            let replaced = reader.is_replaced(name);
+            let slots = reader.slot_count() as u64;
             let current_head = reader.head();
-            if current_head > last_seq {
-                let lag = current_head - last_seq;
-                if lag > slots_u64 {
-                    let skipped = lag - slots_u64;
-                    eprintln!(
-                        "[WARN] SHM ring overrun: skipped {} overwrote entries (head={}, seq={})",
-                        skipped, current_head, last_seq
-                    );
-                    last_seq = current_head - slots_u64;
-                }
 
-                while last_seq < current_head {
-                    let slot = (last_seq % slots_u64) as usize;
-                    match reader.read_slot(slot) {
-                        Ok(frame) => {
-                            println!(
-                                "[SHM Watcher seq={} slot={}] pkts={} drops={} bytes={} flags={}",
-                                last_seq,
-                                slot,
-                                frame.total_packets,
-                                frame.dropped_packets,
-                                frame.total_bytes,
-                                frame.state_flags
-                            );
-                            self.packet_counter.store(frame.total_packets, Ordering::Relaxed);
-                        }
-                        Err(e) => {
-                            eprintln!("[WARN] SHM seq={} slot={} read error: {}", last_seq, slot, e);
-                        }
+            if current_head < last_seq {
+                eprintln!("[WARN] SHM ring was reset (head={}, seq={})", current_head, last_seq);
+                last_seq = current_head.saturating_sub(slots);
+                pending_polls = 0;
+            }
+
+            while last_seq < current_head {
+                match reader.read_seq(last_seq) {
+                    SlotRead::Ready(frame) => {
+                        println!(
+                            "[SHM Watcher seq={} slot={}] pkts={} drops={} bytes={} flags={}",
+                            last_seq,
+                            last_seq % slots,
+                            frame.total_packets,
+                            frame.dropped_packets,
+                            frame.total_bytes,
+                            frame.state_flags
+                        );
+                        self.packet_counter.store(frame.total_packets, Ordering::Relaxed);
+                        last_seq += 1;
                     }
-                    last_seq += 1;
+                    SlotRead::Lapped => {
+                        // At least one further on, because this entry has been overwritten.
+                        let oldest = reader.head().saturating_sub(slots).max(last_seq + 1);
+                        eprintln!(
+                            "[WARN] SHM ring overrun: skipped {} overwritten entries (seq={})",
+                            oldest - last_seq,
+                            last_seq
+                        );
+                        last_seq = oldest;
+                    }
+                    SlotRead::Pending if pending_polls < MAX_PENDING_POLLS => {
+                        pending_polls += 1;
+                        break;
+                    }
+                    SlotRead::Pending => {
+                        eprintln!("[WARN] SHM seq={} was claimed but never written, skipping it", last_seq);
+                        last_seq += 1;
+                    }
+                }
+                pending_polls = 0;
+            }
+
+            if replaced {
+                match Self::attach_shm(name) {
+                    Ok((new_reader, seq)) => {
+                        (reader, last_seq) = (new_reader, seq);
+                        pending_polls = 0;
+                        attach_failed = false;
+                        continue;
+                    }
+                    // The new ring may still be under construction, so try again next time.
+                    Err(e) if !attach_failed => {
+                        eprintln!("[WARN] SHM ring was recreated but is not usable yet: {}", e);
+                        attach_failed = true;
+                    }
+                    Err(_) => {}
                 }
             }
 
@@ -311,8 +348,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "known bug: the watcher stays on the old object after the ring is recreated"]
-    async fn known_bug_watcher_goes_silent_when_the_ring_is_recreated() {
+    async fn shm_watcher_follows_a_recreated_ring() {
         let old = Ring::new(8, 8);
         (0..3).for_each(|_| old.publish());
         let counter = Arc::new(AtomicU64::new(0));
@@ -323,9 +359,28 @@ mod tests {
         // What `shm_arena_bridge unlink` followed by `push` does.
         let new = old.recreate();
         new.publish();
-        let followed = wait_for(&counter, 64).await;
-        let stopped = task.is_finished();
+        assert!(wait_for(&counter, 64).await);
+        new.publish();
+        assert!(wait_for(&counter, 2 * 64).await);
         task.abort();
-        assert!(followed || stopped, "no new data and no error");
+    }
+
+    #[tokio::test]
+    async fn shm_watcher_waits_for_a_slow_writer_but_not_forever() {
+        let ring = Ring::new(8, 8);
+        let counter = Arc::new(AtomicU64::new(0));
+        let mut d = AsyncMetricsDaemon::with_shm_mode(counter.clone(), true);
+        let name = ring.name.clone();
+        let task = tokio::spawn(async move { d.run_shm_watcher_loop(&name).await });
+        let slow = ring.claim();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+        ring.fill(slow);
+        assert!(wait_for(&counter, 64).await);
+        // This writer never finishes; the entry after it must still arrive.
+        ring.claim();
+        ring.publish();
+        assert!(wait_for(&counter, 3 * 64).await);
+        task.abort();
     }
 }

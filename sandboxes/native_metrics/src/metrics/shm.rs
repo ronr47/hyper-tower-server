@@ -3,7 +3,7 @@
 
 use std::io;
 use std::mem;
-use std::ptr::{self, read_unaligned};
+use std::ptr;
 use std::sync::atomic::{fence, AtomicU64, Ordering};
 
 use super::{NetworkMetricFrame, VORTEX_HEADER_BYTES, VORTEX_MAGIC};
@@ -14,6 +14,23 @@ pub struct VortexShmReader {
     data_offset: usize,
     stride: usize,
     capacity: usize,
+    /// Device and inode, to notice when the name points at a new object.
+    id: (u64, u64),
+}
+
+/// What a slot holds for the sequence that was asked for.
+#[derive(Clone, Copy, Debug)]
+pub enum SlotRead {
+    Ready(NetworkMetricFrame),
+    /// Claimed by a writer but not finished.
+    Pending,
+    /// A later entry has taken the slot.
+    Lapped,
+}
+
+/// `state_flags` of a finished slot. Same as SLOT_STAMP in shm_arena_bridge.c.
+fn slot_stamp(seq: u64) -> u64 {
+    (seq << 1) | 1
 }
 
 fn copy_shm_name_stack(name: &str) -> io::Result<[u8; 128]> {
@@ -28,10 +45,10 @@ fn copy_shm_name_stack(name: &str) -> io::Result<[u8; 128]> {
 
 impl VortexShmReader {
     pub fn open(name: &str, stride: usize) -> io::Result<Self> {
-        if stride < mem::size_of::<NetworkMetricFrame>() {
+        if stride < mem::size_of::<NetworkMetricFrame>() || stride % mem::align_of::<AtomicU64>() != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "stride smaller than NetworkMetricFrame",
+                "stride smaller than NetworkMetricFrame or misaligned",
             ));
         }
 
@@ -71,8 +88,9 @@ impl VortexShmReader {
 
         let base = mapped as *const u8;
         let magic = unsafe { ptr::read_unaligned(base as *const u32) };
-        let cap_u32 = unsafe { ptr::read_unaligned(base.add(4) as *const u32) };
+        // The writer sets the magic last, so read the capacity after it.
         fence(Ordering::Acquire);
+        let cap_u32 = unsafe { ptr::read_unaligned(base.add(4) as *const u32) };
 
         if magic != VORTEX_MAGIC {
             unsafe { libc::munmap(mapped, len) };
@@ -95,7 +113,25 @@ impl VortexShmReader {
             data_offset: VORTEX_HEADER_BYTES,
             stride,
             capacity,
+            id: (st.st_dev as u64, st.st_ino as u64),
         })
+    }
+
+    /// True if `name` now refers to a different object. False if it is gone.
+    pub fn is_replaced(&self, name: &str) -> bool {
+        let Ok(cname) = copy_shm_name_stack(name) else {
+            return false;
+        };
+        unsafe {
+            let fd = libc::shm_open(cname.as_ptr() as *const libc::c_char, libc::O_RDONLY, 0);
+            if fd < 0 {
+                return false;
+            }
+            let mut st: libc::stat = mem::zeroed();
+            let rc = libc::fstat(fd, &mut st);
+            libc::close(fd);
+            rc == 0 && (st.st_dev as u64, st.st_ino as u64) != self.id
+        }
     }
 
     pub fn head(&self) -> u64 {
@@ -110,30 +146,35 @@ impl VortexShmReader {
         self.capacity
     }
 
-    pub fn read_slot(&self, slot_index: usize) -> io::Result<NetworkMetricFrame> {
-        let rel_offset = slot_index
-            .checked_mul(self.stride)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "slot offset overflow"))?;
-        let offset = self
-            .data_offset
-            .checked_add(rel_offset)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "header + slot overflow"))?;
-        let end = offset
-            .checked_add(mem::size_of::<NetworkMetricFrame>())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "slot end overflow"))?;
-
-        if end > self.len {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "slot read exceeds mapped SHM length",
-            ));
+    /// Reads entry `seq`, or says why it cannot be trusted.
+    pub fn read_seq(&self, seq: u64) -> SlotRead {
+        if self.capacity == 0 {
+            return SlotRead::Pending;
         }
+        let capacity = self.capacity as u64;
+        // In range: `open` limits the capacity to the slots that fit in the mapping.
+        let offset = self.data_offset + (seq % capacity) as usize * self.stride;
+        let field = |i: usize| unsafe { &*(self.ptr.add(offset + i * 8) as *const AtomicU64) };
 
-        fence(Ordering::Acquire);
-        let src_ptr = unsafe { self.ptr.add(offset) as *const NetworkMetricFrame };
-        let frame = unsafe { read_unaligned(src_ptr) };
-        fence(Ordering::Acquire);
-        Ok(frame)
+        let want = slot_stamp(seq);
+        if field(3).load(Ordering::Acquire) == want {
+            let frame = NetworkMetricFrame {
+                total_packets: field(0).load(Ordering::Relaxed),
+                dropped_packets: field(1).load(Ordering::Relaxed),
+                total_bytes: field(2).load(Ordering::Relaxed),
+                state_flags: 1,
+            };
+            fence(Ordering::Acquire);
+            if field(3).load(Ordering::Relaxed) == want {
+                return SlotRead::Ready(frame);
+            }
+            return SlotRead::Lapped;
+        }
+        if self.head() > seq.saturating_add(capacity) {
+            SlotRead::Lapped
+        } else {
+            SlotRead::Pending
+        }
     }
 }
 
@@ -157,7 +198,6 @@ unsafe impl Sync for VortexShmReader {}
 pub mod testing {
     use super::*;
     use std::ffi::CString;
-    use std::ptr::write_volatile;
     use std::sync::atomic::AtomicU32;
 
     pub const STRIDE: usize = mem::size_of::<NetworkMetricFrame>();
@@ -220,23 +260,24 @@ pub mod testing {
             let i = (seq % self.capacity) as usize;
             assert!(VORTEX_HEADER_BYTES + (i + 1) * STRIDE <= self.len);
             let f = Self::frame(seq);
-            unsafe {
-                let p = self.base.add(VORTEX_HEADER_BYTES + i * STRIDE) as *mut u64;
-                for (k, v) in [f.total_packets, f.dropped_packets, f.total_bytes, f.state_flags].into_iter().enumerate() {
-                    write_volatile(p.add(k), v);
-                }
-            }
+            let offset = VORTEX_HEADER_BYTES + i * STRIDE;
+            let field = |k: usize| unsafe { &*(self.base.add(offset + k * 8) as *const AtomicU64) };
+            field(3).store(0, Ordering::Relaxed);
+            fence(Ordering::Release);
+            field(0).store(f.total_packets, Ordering::Relaxed);
+            field(1).store(f.dropped_packets, Ordering::Relaxed);
+            field(2).store(f.total_bytes, Ordering::Relaxed);
+            field(3).store(slot_stamp(seq), Ordering::Release);
         }
 
-        /// Correct order for a single writer: fill the slot, then publish it.
+        /// A push, in the same order as shm_arena_bridge.c.
         pub fn publish(&self) {
-            let seq = self.head().load(Ordering::Relaxed);
+            let seq = self.claim();
             self.fill(seq);
-            self.head().store(seq + 1, Ordering::Release);
         }
 
-        /// The first half of a push in shm_arena_bridge.c: the head moves before the data is there.
-        pub fn claim_like_bridge(&self) -> u64 {
+        /// The first half of a push: the head moves before the data is there.
+        pub fn claim(&self) -> u64 {
             self.head().fetch_add(1, Ordering::AcqRel)
         }
     }
@@ -263,6 +304,13 @@ mod tests {
             == (b.total_packets, b.dropped_packets, b.total_bytes, b.state_flags)
     }
 
+    fn ready(r: &VortexShmReader, seq: u64) -> NetworkMetricFrame {
+        match r.read_seq(seq) {
+            SlotRead::Ready(f) => f,
+            other => panic!("seq {seq}: {other:?}"),
+        }
+    }
+
     fn kind(r: io::Result<VortexShmReader>) -> io::ErrorKind {
         match r {
             Ok(_) => panic!("opened"),
@@ -279,6 +327,7 @@ mod tests {
             data_offset: VORTEX_HEADER_BYTES,
             stride: STRIDE,
             capacity,
+            id: (0, 0),
         })
     }
 
@@ -289,12 +338,13 @@ mod tests {
         }
         let ring = Ring::new(1, 1);
         assert_eq!(kind(VortexShmReader::open(&ring.name, STRIDE - 1)), io::ErrorKind::InvalidInput);
+        assert_eq!(kind(VortexShmReader::open(&ring.name, STRIDE + 4)), io::ErrorKind::InvalidInput);
         assert_eq!(kind(VortexShmReader::open("/nm_test_missing", STRIDE)), io::ErrorKind::NotFound);
     }
 
     #[test]
     fn objects_that_are_not_rings_are_refused() {
-        for (i, (len, magic)) in [(0, 0), (15, VORTEX_MAGIC), (16, 0), (48, VORTEX_MAGIC.swap_bytes())].into_iter().enumerate() {
+        for (i, (len, magic)) in [(0, 0), (15, VORTEX_MAGIC), (16, 0), (48, VORTEX_MAGIC.swap_bytes()), (48, 0x5652_5431)].into_iter().enumerate() {
             let ring = Ring::create(format!("/nm_test_bad_{}_{i}", std::process::id()), len, magic, 1);
             assert_eq!(kind(VortexShmReader::open(&ring.name, STRIDE)), io::ErrorKind::InvalidData, "{len}");
         }
@@ -313,23 +363,33 @@ mod tests {
     }
 
     #[test]
-    fn slots_read_back_exactly_and_stop_at_the_end() {
+    fn entries_read_back_exactly_until_they_are_lapped() {
         let ring = Ring::new(4, 4);
         let r = VortexShmReader::open(&ring.name, STRIDE).unwrap();
         assert_eq!(r.head(), 0);
+        assert!(matches!(r.read_seq(0), SlotRead::Pending));
         (0..4).for_each(|_| ring.publish());
         assert_eq!(r.head(), 4);
-        for i in 0..4 {
-            assert!(same(&r.read_slot(i).unwrap(), &Ring::frame(i as u64)));
-        }
-        for i in [4, usize::MAX / STRIDE, usize::MAX] {
-            assert!(r.read_slot(i).is_err(), "{i}");
-        }
+        (0..4).for_each(|seq| assert!(same(&ready(&r, seq), &Ring::frame(seq))));
         ring.publish();
-        assert!(same(&r.read_slot(0).unwrap(), &Ring::frame(4)), "a lap replaces the oldest slot");
+        assert!(matches!(r.read_seq(0), SlotRead::Lapped));
+        assert!(same(&ready(&r, 4), &Ring::frame(4)));
+        let empty = Ring::new(0, 4);
+        let r = VortexShmReader::open(&empty.name, STRIDE).unwrap();
+        assert!(matches!(r.read_seq(u64::MAX), SlotRead::Pending));
     }
 
-    /// Sound as long as the writer fills before it publishes and never laps a reader.
+    #[test]
+    fn a_recreated_ring_is_noticed_and_a_missing_one_is_not() {
+        let old = Ring::new(4, 4);
+        let r = VortexShmReader::open(&old.name, STRIDE).unwrap();
+        assert!(!r.is_replaced(&old.name));
+        assert!(!r.is_replaced("/nm_test_missing"));
+        let new = old.recreate();
+        assert!(r.is_replaced(&new.name));
+    }
+
+    /// The writer never laps a reader here, so every frame must arrive.
     fn stream(readers: usize, open: impl Fn(&Ring) -> mem::ManuallyDrop<VortexShmReader> + Sync) {
         const CAP: u64 = 8;
         const COUNT: u64 = 20_000;
@@ -341,10 +401,16 @@ mod tests {
                 s.spawn(move || {
                     let r = open(ring);
                     for seq in 0..COUNT {
-                        while r.head() <= seq {
-                            std::thread::yield_now();
-                        }
-                        let f = r.read_slot((seq % CAP) as usize).unwrap();
+                        let f = loop {
+                            match r.read_seq(seq) {
+                                SlotRead::Ready(f) => break f,
+                                SlotRead::Pending => std::thread::yield_now(),
+                                SlotRead::Lapped => {
+                                    d.store(COUNT, Ordering::Release);
+                                    panic!("seq {seq} was lapped");
+                                }
+                            }
+                        };
                         // Let the writer finish even if this assertion is about to fail.
                         d.store(if same(&f, &Ring::frame(seq)) { seq + 1 } else { COUNT }, Ordering::Release);
                         assert!(same(&f, &Ring::frame(seq)), "seq {seq}: {f:?}");
@@ -370,24 +436,23 @@ mod tests {
         stream(3, |ring| reader_on_same_mapping(ring, 8));
     }
 
-    // ---- known races, kept as reproducers: cargo test -- --ignored known_bug ----
-
     #[test]
-    #[ignore = "known bug: shm_arena_bridge.c advances the head before it writes the slot"]
-    fn known_bug_head_exposes_a_slot_that_is_not_written_yet() {
+    fn claimed_slot_is_pending_until_it_is_written() {
         let ring = Ring::new(4, 4);
         let r = VortexShmReader::open(&ring.name, STRIDE).unwrap();
-        let seq = ring.claim_like_bridge();
-        // The writer is preempted here. The watcher reads every slot below the head, once.
-        assert!(r.head() > seq);
-        let f = r.read_slot(seq as usize).unwrap();
-        ring.fill(seq);
-        assert!(same(&f, &Ring::frame(seq)), "accepted an unwritten frame: {f:?}");
+        // One full lap first, so the slot also holds an old entry.
+        for _ in 0..2 {
+            let seq = ring.claim();
+            assert!(r.head() > seq);
+            assert!(matches!(r.read_seq(seq), SlotRead::Pending));
+            ring.fill(seq);
+            assert!(same(&ready(&r, seq), &Ring::frame(seq)));
+            (0..3).for_each(|_| ring.publish());
+        }
     }
 
     #[test]
-    #[ignore = "known bug: read_slot cannot tell that the slot was overwritten while it was read"]
-    fn known_bug_lapped_reader_accepts_the_wrong_frame() {
+    fn lapped_reader_never_accepts_a_wrong_frame() {
         const CAP: u64 = 4;
         let ring = Ring::new(CAP as usize, CAP as u32);
         let stop = AtomicBool::new(false);
@@ -395,8 +460,8 @@ mod tests {
         std::thread::scope(|s| {
             s.spawn(|| {
                 while !stop.load(Ordering::Relaxed) {
-                    let seq = ring.claim_like_bridge();
-                    ring.fill(seq);
+                    ring.publish();
+                    (0..200).for_each(|_| std::hint::spin_loop());
                 }
             });
             let r = VortexShmReader::open(&ring.name, STRIDE).unwrap();
@@ -405,7 +470,7 @@ mod tests {
                 let head = r.head();
                 // The same window the watcher reads after it skips ahead.
                 for seq in head.saturating_sub(CAP)..head {
-                    let f = r.read_slot((seq % CAP) as usize).unwrap();
+                    let SlotRead::Ready(f) = r.read_seq(seq) else { continue };
                     read += 1;
                     wrong += u64::from(!same(&f, &Ring::frame(seq)));
                     torn += u64::from(f.total_bytes != f.total_packets * 1500);
@@ -413,6 +478,7 @@ mod tests {
             }
             stop.store(true, Ordering::Relaxed);
         });
+        assert!(read > 0, "nothing was read, so nothing was checked");
         assert_eq!((wrong, torn), (0, 0), "of {read} reads: {wrong} wrong frame, {torn} torn");
     }
 }

@@ -14,12 +14,19 @@
 
 #define SHM_ARENA_NAME "/sovereign_vortex_ring_v1"
 #define RING_CAPACITY  1024U
+/* "VRT2": slots carry a sequence stamp. "VRT1" rings did not, and are reinitialised. */
+#define RING_MAGIC     0x56525432U
+
+/* state_flags is 0 while a slot is being written, then (seq << 1) | 1. Bit 0 means ready;
+ * the rest lets a reader check that the slot still holds the entry it asked for.
+ * Writers must not lag each other by a whole lap of the ring. */
+#define SLOT_STAMP(seq) (((seq) << 1) | 1ULL)
 
 typedef struct {
-    uint64_t total_packets;
-    uint64_t dropped_packets;
-    uint64_t total_bytes;
-    uint64_t state_flags;
+    _Atomic uint64_t total_packets;
+    _Atomic uint64_t dropped_packets;
+    _Atomic uint64_t total_bytes;
+    _Atomic uint64_t state_flags;
 } __attribute__((aligned(8))) metric_slot_t;
 
 typedef struct {
@@ -48,12 +55,12 @@ static shared_ring_t *open_shared_ring(void) {
         return NULL;
     }
     shared_ring_t *r = (shared_ring_t *)ptr;
-    if (r->magic != 0x56525431U) {
+    if (r->magic != RING_MAGIC) {
         memset(r, 0, sizeof(*r));
         r->capacity = RING_CAPACITY;
         atomic_init(&r->head, 0);
         atomic_thread_fence(memory_order_release);
-        r->magic = 0x56525431U;
+        r->magic = RING_MAGIC;
     }
     return r;
 }
@@ -81,17 +88,20 @@ int main(int argc, char **argv) {
         uint64_t idx = (h > 0) ? ((h - 1ULL) % RING_CAPACITY) : 0ULL;
         const metric_slot_t *s = &r->slots[idx];
         printf("shm=%s cap=%u head=%" PRIu64 " pkts=%" PRIu64 " bytes=%" PRIu64 " flags=%" PRIu64 "\n",
-               SHM_ARENA_NAME, r->capacity, h, s->total_packets, s->total_bytes, s->state_flags);
+               SHM_ARENA_NAME, r->capacity, h, atomic_load(&s->total_packets), atomic_load(&s->total_bytes),
+               atomic_load(&s->state_flags) & UINT64_C(1));
     } else {
         for (uint64_t i = 0; i < count; i++) {
             uint64_t seq = atomic_fetch_add_explicit(&r->head, 1ULL, memory_order_acq_rel);
             metric_slot_t *s = &r->slots[seq % RING_CAPACITY];
-            s->total_packets = (seq + 1ULL) * 64ULL;
-            s->dropped_packets = 0ULL;
-            s->total_bytes = s->total_packets * 1500ULL;
-            s->state_flags = 1ULL;
+            uint64_t packets = (seq + 1ULL) * 64ULL;
+            atomic_store_explicit(&s->state_flags, 0ULL, memory_order_relaxed);
+            atomic_thread_fence(memory_order_release);
+            atomic_store_explicit(&s->total_packets, packets, memory_order_relaxed);
+            atomic_store_explicit(&s->dropped_packets, 0ULL, memory_order_relaxed);
+            atomic_store_explicit(&s->total_bytes, packets * 1500ULL, memory_order_relaxed);
+            atomic_store_explicit(&s->state_flags, SLOT_STAMP(seq), memory_order_release);
         }
-        atomic_thread_fence(memory_order_release);
         printf("pushed=%" PRIu64 " head=%" PRIu64 "\n",
                count, atomic_load_explicit(&r->head, memory_order_acquire));
     }
