@@ -20,3 +20,4 @@ bin/*
 .ht-qbuild.ledger
 .ht-qbuild.tmp
 .qoracle.ground
+.qsnap/
