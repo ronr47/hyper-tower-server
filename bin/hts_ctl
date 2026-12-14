@@ -9,6 +9,22 @@ LINUM_ENGINE_MANIFEST="/home/ron/archives/R2_RECOVERY_RAW/sda8_linum_engine/Carg
 LIMBO_RUNTIME_DIR="$LINUM_SRC/limbo_costnet_runtime"
 BEAST_DIR="/home/ron/beast"
 CARGO_BIN="${CARGO_BIN:-$HOME/.cargo/bin/cargo}"
+VERIFY_BIN="${VERIFY_BIN:-/home/ron/src/ai/verify-team/bin/verify}"
+GATEWAY_EPOLL_BIN="${GATEWAY_EPOLL_BIN:-/home/ron/src/ai/gateway_epoll/target/release/gateway_epoll}"
+
+# Stops with a useful message if program $1 is missing or too old to have option $2.
+require_option() {
+  local help_text
+  if [ ! -x "$1" ]; then
+    echo "hts_ctl: $1 not found; set $3 to its path" >&2
+    exit 1
+  fi
+  help_text="$("$1" --help 2>&1)" || true
+  if [[ "$help_text" != *"$2"* ]]; then
+    echo "hts_ctl: $1 has no $2 option; update it, or set $3 to a newer one" >&2
+    exit 1
+  fi
+}
 
 cmd="${1:-status}"
 shift 2>/dev/null || true
@@ -144,11 +160,19 @@ case "$cmd" in
     ls -lh "$BEAST_DIR/Makefile" "$BEAST_DIR/boot" "$BEAST_DIR/kernel" 2>/dev/null || true
     command -v qemu-system-i386 || true
     ;;
+  verdicts)
+    require_option "$VERIFY_BIN" --serve VERIFY_BIN
+    exec "$VERIFY_BIN" --serve --ui "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." "$@"
+    ;;
+  tail)
+    require_option "$GATEWAY_EPOLL_BIN" --tail GATEWAY_EPOLL_BIN
+    exec "$GATEWAY_EPOLL_BIN" --tail ${1:+--replay-from "$1"}
+    ;;
   r2)
     command r2 "$@"
     ;;
   *)
-    echo "Usage: hts_ctl {status|fortress|shield|seal|perimeter|scrub|hud|blast|dma|forge|sovereign-build|pulse|sweep|ring|proto|shm|release-build|linum-check|limbo-check|limbo-test|limbo-bench|vmm-bench|beast-info|r2} [args...]"
+    echo "Usage: hts_ctl {status|fortress|shield|seal|perimeter|scrub|hud|blast|dma|forge|sovereign-build|pulse|sweep|ring|proto|shm|release-build|linum-check|limbo-check|limbo-test|limbo-bench|vmm-bench|beast-info|verdicts|tail|r2} [args...]"
     exit 1
     ;;
 esac
