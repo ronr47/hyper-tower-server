@@ -85,7 +85,9 @@ impl TopologyGenome {
             return Err(TopologyError::SelfLoopForbidden { node: from });
         }
         let max_edges = self.node_count.saturating_mul(self.node_count.saturating_sub(1));
-        if self.edges.len() >= max_edges {
+        // Replacing an edge does not grow the graph, so the limit only applies to new ones.
+        let replaces = self.edges.iter().any(|e| e.from == from && e.to == to);
+        if !replaces && self.edges.len() >= max_edges {
             return Err(TopologyError::MaxEdgesReached { max_edges });
         }
         self.edges.retain(|e| !(e.from == from && e.to == to));
@@ -250,5 +252,38 @@ mod tests {
                 node_count: 3
             })
         );
+    }
+
+    fn complete_graph(node_count: usize) -> TopologyGenome {
+        let mut g = TopologyGenome::new(node_count).unwrap();
+        for from in 0..node_count {
+            for to in (0..node_count).filter(|&to| to != from) {
+                g.add_edge(from, to, 0).unwrap();
+            }
+        }
+        assert_eq!(g.edges.len(), node_count * (node_count - 1));
+        g
+    }
+
+    #[test]
+    fn full_graph_still_accepts_weight_changes() {
+        let mut g = complete_graph(3);
+        assert_eq!(g.add_edge(0, 1, 500), Ok(true));
+        assert_eq!(g.edges.len(), 6);
+        let weights: Vec<i32> = g
+            .edges
+            .iter()
+            .filter(|e| (e.from, e.to) == (0, 1))
+            .map(|e| e.weight_milli)
+            .collect();
+        assert_eq!(weights, [500]);
+    }
+
+    #[test]
+    fn evolution_from_a_full_graph_does_not_abort() {
+        for seed in 0..32 {
+            let out = evolve_topology(complete_graph(3), seed, 8, 12);
+            assert!(out.is_ok(), "seed {seed}: {out:?}");
+        }
     }
 }
