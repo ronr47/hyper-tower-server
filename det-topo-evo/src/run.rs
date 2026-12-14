@@ -3,7 +3,7 @@
 //! A run is fully described by its `Params` and a generation number. Speed, pauses and viewers
 //! are kept outside `Run`, so they cannot influence what it computes.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -28,6 +28,47 @@ pub struct Change {
     pub to: usize,
     pub before: Option<i32>,
     pub after: Option<i32>,
+    /// Of the graph with this change applied.
+    pub score: i64,
+    pub hash: u64,
+}
+
+/// Every change of the run, oldest first, so any earlier moment can be rebuilt. A run is cloned
+/// every generation; full chunks are shared between the clones instead of being copied.
+#[derive(Clone, Debug, Default)]
+pub struct ChangeLog {
+    chunks: Vec<Arc<Vec<Change>>>,
+}
+
+impl ChangeLog {
+    const CHUNK: usize = 256;
+
+    fn push(&mut self, change: Change) {
+        if self.len() % Self::CHUNK == 0 {
+            self.chunks.push(Arc::new(Vec::with_capacity(Self::CHUNK)));
+        }
+        if let Some(tail) = self.chunks.last_mut() {
+            Arc::make_mut(tail).push(change);
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.chunks.last().map_or(0, |tail| (self.chunks.len() - 1) * Self::CHUNK + tail.len())
+    }
+
+    pub fn last(&self) -> Option<&Change> {
+        self.chunks.last()?.last()
+    }
+
+    pub fn newest_first(&self) -> impl Iterator<Item = &Change> {
+        self.chunks.iter().rev().flat_map(|chunk| chunk.iter().rev())
+    }
+
+    /// The changes from number `start` on. Skips whole chunks, so a late start costs nothing.
+    pub fn starting_at(&self, start: usize) -> impl Iterator<Item = &Change> {
+        let chunks = self.chunks.iter().skip(start / Self::CHUNK);
+        chunks.flat_map(|chunk| chunk.iter()).skip(start % Self::CHUNK)
+    }
 }
 
 /// Scores of the whole run in bounded space. When full, it drops every other point.
@@ -69,14 +110,11 @@ pub struct Run {
     pub accepted: u64,
     pub nodes_reached: usize,
     pub history: History,
-    /// Newest first.
-    pub changes: VecDeque<Change>,
+    pub changes: ChangeLog,
     pub tie_break: TieBreakMode,
 }
 
 impl Run {
-    const CHANGES_KEPT: usize = 8;
-
     pub fn new(params: Params) -> Result<Self, TopologyError> {
         let genome = TopologyGenome::new(params.nodes)?;
         let score = score_topology(&genome);
@@ -91,7 +129,7 @@ impl Run {
             accepted: 0,
             nodes_reached: 0,
             history,
-            changes: VecDeque::new(),
+            changes: ChangeLog::default(),
             genome,
             tie_break: TieBreakMode::ScoreOnly,
         })
@@ -163,13 +201,22 @@ impl Run {
     }
 
     fn accept(&mut self, winner: TopologyGenome) {
-        if let Some(change) = changed_edge(&self.genome, &winner, self.generation) {
-            self.changes.push_front(change);
-            self.changes.truncate(Self::CHANGES_KEPT);
-        }
         self.accepted += 1;
         self.score = score_topology(&winner);
         self.hash = winner.structural_hash();
+        let before = self.genome.edges.difference(&winner.edges).next();
+        let after = winner.edges.difference(&self.genome.edges).next();
+        if let Some(edge) = after.or(before) {
+            self.changes.push(Change {
+                generation: self.generation,
+                from: edge.from,
+                to: edge.to,
+                before: before.map(|e| e.weight_milli),
+                after: after.map(|e| e.weight_milli),
+                score: self.score,
+                hash: self.hash,
+            });
+        }
         let reached: BTreeSet<usize> = winner.edges.iter().flat_map(|e| [e.from, e.to]).collect();
         self.nodes_reached = reached.len();
         self.genome = winner;
@@ -185,7 +232,7 @@ impl Run {
     }
 
     pub fn since_last_change(&self) -> u64 {
-        self.generation - self.changes.front().map_or(0, |c| c.generation)
+        self.generation - self.changes.last().map_or(0, |c| c.generation)
     }
 
     /// The receipt: this command recomputes the state and fails if the hash differs.
@@ -196,19 +243,6 @@ impl Run {
             self.generation, self.hash
         )
     }
-}
-
-fn changed_edge(parent: &TopologyGenome, child: &TopologyGenome, generation: u64) -> Option<Change> {
-    let before = parent.edges.difference(&child.edges).next();
-    let after = child.edges.difference(&parent.edges).next();
-    let edge = after.or(before)?;
-    Some(Change {
-        generation,
-        from: edge.from,
-        to: edge.to,
-        before: before.map(|e| e.weight_milli),
-        after: after.map(|e| e.weight_milli),
-    })
 }
 
 // ---------------------------------------------------------------------------
@@ -421,12 +455,12 @@ pub mod tests {
             run.step().unwrap();
             assert!(run.score >= score && run.score <= run.ceiling);
             assert_eq!(run.accepted > accepted, run.genome != parent);
-            if let (true, Some(c)) = (run.accepted > accepted, run.changes.front()) {
+            if let (true, Some(c)) = (run.accepted > accepted, run.changes.last()) {
                 let weight = |g: &TopologyGenome| {
                     g.edges.iter().find(|e| (e.from, e.to) == (c.from, c.to)).map(|e| e.weight_milli)
                 };
                 assert_eq!((c.before, c.after), (weight(&parent), weight(&run.genome)));
-                assert_eq!(c.generation, run.generation);
+                assert_eq!((c.generation, c.score, c.hash), (run.generation, run.score, run.hash));
             }
         }
         let start = TopologyGenome::new(PARAMS.nodes).unwrap();
@@ -434,6 +468,29 @@ pub mod tests {
         assert_eq!(run.genome, library);
         assert_eq!(run.hash, library.structural_hash());
         assert_eq!(Run::replay(PARAMS, 500).unwrap().genome, library);
+    }
+
+    #[test]
+    fn the_change_log_rebuilds_every_moment() {
+        let run = Run::replay(PARAMS, 1500).unwrap();
+        assert_eq!(run.changes.len() as u64, run.accepted);
+        assert!(run.changes.len() > ChangeLog::CHUNK * 2);
+        let mut graph = TopologyGenome::new(PARAMS.nodes).unwrap();
+        for change in run.changes.starting_at(0) {
+            match change.after {
+                Some(weight) => assert!(graph.add_edge(change.from, change.to, weight).unwrap()),
+                None => assert!(graph.remove_edge(change.from, change.to)),
+            }
+            assert_eq!((graph.structural_hash(), score_topology(&graph)), (change.hash, change.score));
+        }
+        assert_eq!(graph, run.genome);
+
+        let all: Vec<_> = run.changes.starting_at(0).copied().collect();
+        for start in [1, 255, 256, 257, all.len() - 1, all.len(), all.len() + 999, usize::MAX] {
+            let tail: Vec<_> = run.changes.starting_at(start).copied().collect();
+            assert_eq!(tail, all.get(start..).unwrap_or_default());
+        }
+        assert!(run.changes.newest_first().eq(all.iter().rev()));
     }
 
     #[test]

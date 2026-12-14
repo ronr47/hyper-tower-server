@@ -184,7 +184,7 @@ fn panel(view: &View, width: usize) -> Vec<Line> {
         fact("nodes reached", format!(" {} of {}", run.nodes_reached, run.params.nodes)),
         Line::default(),
     ]);
-    lines.extend(run.changes.iter().take(4).enumerate().map(|(i, change)| {
+    lines.extend(run.changes.newest_first().take(4).enumerate().map(|(i, change)| {
         Line::new(if i == 0 { Ink::Plain } else { Ink::Quiet }, describe(change))
     }));
     lines
