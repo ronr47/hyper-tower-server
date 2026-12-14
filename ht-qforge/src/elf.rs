@@ -91,7 +91,17 @@ fn read_cstr(strtab: &[u8], idx: usize) -> String {
     }
     let slice = &strtab[idx..];
     let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
-    String::from_utf8_lossy(&slice[..end]).into_owned()
+    // Names come from the file and end up on a terminal, which would obey control codes.
+    String::from_utf8_lossy(&slice[..end])
+        .chars()
+        .map(|c| {
+            if c.is_control() {
+                char::REPLACEMENT_CHARACTER
+            } else {
+                c
+            }
+        })
+        .collect()
 }
 
 /// Lightweight zero-dependency Rust legacy symbol demangler (`_ZN...E`).

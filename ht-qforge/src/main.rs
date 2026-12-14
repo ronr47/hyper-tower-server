@@ -105,6 +105,14 @@ fn probe_cores() -> Vec<(usize, u64)> {
         .collect()
 }
 
+fn shorten(name: &str, width: usize) -> String {
+    if name.chars().count() <= width {
+        return name.to_string();
+    }
+    let start: String = name.chars().take(width - 1).collect();
+    start + "…"
+}
+
 fn format_bytes(b: u64) -> String {
     if b >= 1024 * 1024 {
         format!("{:.2} MB", b as f64 / (1024.0 * 1024.0))
@@ -167,7 +175,7 @@ fn main() -> ExitCode {
             .collect();
         println!(
             "SECTION  {:<17} [{}] {:>10} ({:>5.1}%)",
-            sec.name,
+            shorten(&sec.name, 17),
             bar,
             format_bytes(sec.size),
             pct
@@ -180,13 +188,7 @@ fn main() -> ExitCode {
         println!("HEAVIEST FUNCTIONS (share of .text):");
         for (i, sym) in report.top_symbols.iter().enumerate() {
             let pct = (sym.size as f64 / text_size.max(1) as f64) * 100.0;
-            let disp = if sym.name.chars().count() > 48 {
-                let mut s: String = sym.name.chars().take(47).collect();
-                s.push('…');
-                s
-            } else {
-                sym.name.clone()
-            };
+            let disp = shorten(&sym.name, 48);
             println!(
                 "  {}. {:<48} {:>9} ({:>4.1}%)",
                 i + 1,
@@ -258,6 +260,24 @@ mod tests {
             }
         }
         assert!(analyze_elf(&bytes).is_ok());
+    }
+
+    #[test]
+    fn names_cannot_control_the_terminal() {
+        let mut bytes = std::fs::read("/proc/self/exe").unwrap();
+        let at = bytes.windows(7).rposition(|w| w == b"\0.text\0").unwrap();
+        bytes[at + 1..at + 6].copy_from_slice(b"\x1b[2J\x07");
+        let names: Vec<String> = analyze_elf(&bytes)
+            .unwrap()
+            .sections
+            .into_iter()
+            .map(|s| s.name)
+            .collect();
+        assert!(
+            names.iter().any(|n| n == "\u{FFFD}[2J\u{FFFD}"),
+            "{names:?}"
+        );
+        assert!(!names.iter().any(|n| n.contains(char::is_control)));
     }
 
     #[test]
