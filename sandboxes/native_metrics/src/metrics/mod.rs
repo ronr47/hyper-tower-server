@@ -62,8 +62,8 @@ impl AsyncMetricsDaemon {
         }
     }
 
-    async fn run_shm_watcher_loop(&mut self) -> Result<(), &'static str> {
-        let reader = VortexShmReader::open(VORTEX_SHM_NAME, METRICS_STRIDE as usize)
+    async fn run_shm_watcher_loop(&mut self, name: &str) -> Result<(), &'static str> {
+        let reader = VortexShmReader::open(name, METRICS_STRIDE as usize)
             .map_err(|_| "FAIL: Unable to open /sovereign_vortex_ring_v1 SHM ring")?;
 
         let slots = reader.slot_count();
@@ -77,7 +77,7 @@ impl AsyncMetricsDaemon {
 
         println!(
             "[+] Attached read-only SHM reader to {} ({} bytes, {} slots, head={}, seq={})",
-            VORTEX_SHM_NAME,
+            name,
             reader.len,
             slots,
             initial_head,
@@ -126,7 +126,7 @@ impl AsyncMetricsDaemon {
 
     pub async fn run_metrics_watcher_loop(&mut self) -> Result<(), &'static str> {
         if self.shm_mode {
-            return self.run_shm_watcher_loop().await;
+            return self.run_shm_watcher_loop(VORTEX_SHM_NAME).await;
         }
 
         let ring_end = self
@@ -185,5 +185,147 @@ impl Drop for AsyncMetricsDaemon {
                 libc::munmap(self.ring_base as *mut libc::c_void, METRICS_RING_SIZE as usize);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shm::testing::Ring;
+    use super::*;
+    use std::time::Duration;
+
+    fn daemon() -> (AsyncMetricsDaemon, Arc<AtomicU64>) {
+        let counter = Arc::new(AtomicU64::new(0));
+        (AsyncMetricsDaemon::new(counter.clone()), counter)
+    }
+
+    fn slot(d: &AsyncMetricsDaemon, i: u32) -> *mut NetworkMetricFrame {
+        assert!(i < MAX_METRICS_SLOTS);
+        (d.ring_base + i as u64 * METRICS_STRIDE) as *mut NetworkMetricFrame
+    }
+
+    fn frame(packets: u64, flags: u64) -> NetworkMetricFrame {
+        NetworkMetricFrame { total_packets: packets, dropped_packets: 1, total_bytes: 2, state_flags: flags }
+    }
+
+    /// The loops never return on success, so run them for a while and stop them.
+    async fn run_for(ms: u64, f: impl std::future::Future<Output = Result<(), &'static str>>) {
+        if let Ok(r) = tokio::time::timeout(Duration::from_millis(ms), f).await {
+            panic!("the watcher stopped: {r:?}");
+        }
+    }
+
+    async fn wait_for(counter: &AtomicU64, want: u64) -> bool {
+        for _ in 0..300 {
+            if counter.load(Ordering::Relaxed) == want {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    }
+
+    // ---- private ring ----------------------------------------------------
+
+    #[test]
+    fn two_daemons_do_not_share_a_ring() {
+        let ((a, _), (b, _)) = (daemon(), daemon());
+        assert_ne!(a.ring_base, b.ring_base);
+        unsafe {
+            write_volatile(slot(&a, 0), frame(9, 1));
+            assert_eq!(read_volatile(slot(&b, 0)).total_packets, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn ready_frame_is_counted_once_and_marked_read() {
+        let (mut d, counter) = daemon();
+        unsafe { write_volatile(slot(&d, 0), frame(u64::MAX, 1)) };
+        run_for(100, d.run_metrics_watcher_loop()).await;
+        assert_eq!(counter.load(Ordering::Relaxed), u64::MAX);
+        let f = unsafe { read_volatile(slot(&d, 0)) };
+        assert_eq!((f.total_packets, f.dropped_packets, f.total_bytes, f.state_flags), (u64::MAX, 1, 2, 0));
+        assert_eq!(d.ring_cursor, 1);
+    }
+
+    #[tokio::test]
+    async fn frames_not_marked_ready_are_left_alone() {
+        for flags in [0, 2, u64::MAX] {
+            let (mut d, counter) = daemon();
+            unsafe { write_volatile(slot(&d, 0), frame(5, flags)) };
+            run_for(100, d.run_metrics_watcher_loop()).await;
+            assert_eq!(counter.load(Ordering::Relaxed), 0, "flags {flags}");
+            assert_eq!(unsafe { read_volatile(slot(&d, 0)) }.state_flags, flags);
+        }
+    }
+
+    #[tokio::test]
+    async fn cursor_wraps_from_the_last_slot_to_the_first() {
+        let (mut d, counter) = daemon();
+        d.ring_cursor = MAX_METRICS_SLOTS - 1;
+        unsafe {
+            write_volatile(slot(&d, MAX_METRICS_SLOTS - 1), frame(1, 1));
+            write_volatile(slot(&d, 0), frame(2, 1));
+        }
+        run_for(750, d.run_metrics_watcher_loop()).await;
+        assert_eq!(counter.load(Ordering::Relaxed), 2);
+        assert_eq!(d.ring_cursor, 1);
+    }
+
+    #[tokio::test]
+    async fn cursor_outside_the_ring_is_an_error() {
+        for cursor in [MAX_METRICS_SLOTS, u32::MAX] {
+            let (mut d, _) = daemon();
+            d.ring_cursor = cursor;
+            assert!(d.run_metrics_watcher_loop().await.is_err());
+        }
+    }
+
+    // ---- shared ring -----------------------------------------------------
+
+    #[tokio::test]
+    async fn shm_watcher_needs_a_usable_ring() {
+        let mut d = AsyncMetricsDaemon::with_shm_mode(Arc::default(), true);
+        assert_eq!(d.ring_base, 0);
+        assert!(d.run_shm_watcher_loop("/nm_test_missing").await.is_err());
+        let empty = Ring::new(0, 4);
+        assert!(d.run_shm_watcher_loop(&empty.name).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn shm_watcher_reads_history_then_follows() {
+        let ring = Ring::new(8, 8);
+        (0..3).for_each(|_| ring.publish());
+        let counter = Arc::new(AtomicU64::new(0));
+        let mut d = AsyncMetricsDaemon::with_shm_mode(counter.clone(), true);
+        let name = ring.name.clone();
+        let task = tokio::spawn(async move { d.run_shm_watcher_loop(&name).await });
+        assert!(wait_for(&counter, 3 * 64).await);
+        (0..2).for_each(|_| ring.publish());
+        assert!(wait_for(&counter, 5 * 64).await);
+        // Far more than one lap between two polls: it must skip ahead, not read out of range.
+        (0..1000).for_each(|_| ring.publish());
+        assert!(wait_for(&counter, 1005 * 64).await);
+        assert!(!task.is_finished());
+        task.abort();
+    }
+
+    #[tokio::test]
+    #[ignore = "known bug: the watcher stays on the old object after the ring is recreated"]
+    async fn known_bug_watcher_goes_silent_when_the_ring_is_recreated() {
+        let old = Ring::new(8, 8);
+        (0..3).for_each(|_| old.publish());
+        let counter = Arc::new(AtomicU64::new(0));
+        let mut d = AsyncMetricsDaemon::with_shm_mode(counter.clone(), true);
+        let name = old.name.clone();
+        let task = tokio::spawn(async move { d.run_shm_watcher_loop(&name).await });
+        assert!(wait_for(&counter, 3 * 64).await);
+        // What `shm_arena_bridge unlink` followed by `push` does.
+        let new = old.recreate();
+        new.publish();
+        let followed = wait_for(&counter, 64).await;
+        let stopped = task.is_finished();
+        task.abort();
+        assert!(followed || stopped, "no new data and no error");
     }
 }

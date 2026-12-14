@@ -155,3 +155,33 @@ pub async fn run_http_server(bind_addr: &str, shared_counter: Arc<AtomicU64>) ->
         });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stack_buf_truncates_and_reports_overflow() {
+        let mut b = StackBuf::<4>::new();
+        assert!(b.write_str("ab").is_ok());
+        assert!(b.write_str("cd").is_ok());
+        assert!(b.write_str("").is_ok());
+        assert!(b.write_str("e").is_err());
+        assert_eq!(b.as_bytes(), b"abcd");
+        let mut b = StackBuf::<4>::new();
+        assert!(b.write_str("abcdef").is_err());
+        assert_eq!(b.as_bytes(), b"abcd");
+        assert!(StackBuf::<0>::new().write_str("a").is_err());
+    }
+
+    #[test]
+    fn telemetry_reports_the_counter_and_fits_its_buffer() {
+        for ticks in [0, u64::MAX] {
+            let mut b = StackBuf::<512>::new();
+            write_telemetry_json(&mut b, ticks);
+            let s = core::str::from_utf8(b.as_bytes()).unwrap();
+            assert!(s.contains(&format!("\"daemon_ticks\": {ticks},")), "{s}");
+            assert!(s.ends_with('}'), "cut off: {s}");
+        }
+    }
+}
