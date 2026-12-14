@@ -15,3 +15,7 @@ configuration_keys/phone.conf
 # Compiled sovereign binaries (rebuilt via hts_ctl sovereign-build)
 bin/*
 !bin/hts_ctl
+
+# Local cache of ht-qbuild
+.ht-qbuild.ledger
+.ht-qbuild.tmp

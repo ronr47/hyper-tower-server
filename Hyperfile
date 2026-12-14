@@ -1,0 +1,17 @@
+# Hyperfile — Workstation Reactor Manifest for hyper-tower-server
+# Builds happen in RAM (/dev/shm). The release binary is copied to disk, so it outlasts a restart.
+
+node det-topo-check
+in: det-topo-evo/Cargo.toml det-topo-evo/Cargo.lock det-topo-evo/src
+cmd: cargo check --manifest-path det-topo-evo/Cargo.toml --target-dir "${HT_SHM_TARGET:-det-topo-evo/target}"
+
+node det-topo-test
+deps: det-topo-check
+in: det-topo-evo/Cargo.toml det-topo-evo/Cargo.lock det-topo-evo/src
+cmd: cargo test --manifest-path det-topo-evo/Cargo.toml --target-dir "${HT_SHM_TARGET:-det-topo-evo/target}"
+
+node det-topo-release
+deps: det-topo-test
+in: det-topo-evo/Cargo.toml det-topo-evo/Cargo.lock det-topo-evo/src
+out: det-topo-evo/target/release/det-topo-evo
+cmd: T="${HT_SHM_TARGET:-det-topo-evo/target}"; cargo build --release --manifest-path det-topo-evo/Cargo.toml --target-dir "$T" && { [ "$T" -ef det-topo-evo/target ] || install -D "$T/release/det-topo-evo" det-topo-evo/target/release/det-topo-evo; }
