@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>det-topo-evo</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --page:     light-dark(#f9f9f9, #0b0b0b);
+  --surface:  light-dark(#ffffff, #191919);
+  --ink:      light-dark(#191919, #efefef);
+  --quiet:    light-dark(#666666, #9c9c9c);
+  --hairline: light-dark(#e7e7e7, #303030);
+  --axis:     light-dark(#c2c2c2, #474747);
+  --zero:     light-dark(#efefef, #383838);
+  --positive: light-dark(#257de0, #338ced);
+  --negative: light-dark(#ec4647, #eb6263);
+  --critical: #dc3c3d;
+}
+* { box-sizing: border-box; margin: 0; }
+body { background: var(--page); color: var(--ink); font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+main { max-width: 1120px; margin: 0 auto; padding: 24px 16px 48px; display: grid; gap: 16px; }
+header { display: flex; flex-wrap: wrap; gap: 4px 16px; align-items: baseline; }
+h1 { font-size: 18px; font-weight: 600; }
+h2 { font-size: 14px; font-weight: 600; }
+.quiet { color: var(--quiet); }
+.lost::before { content: "⚠ "; color: var(--critical); }
+.card { background: var(--surface); border: 1px solid var(--hairline); border-radius: 8px; padding: 16px; min-width: 0; }
+.hero { font-size: 40px; font-weight: 600; line-height: 1.2; }
+.meter { height: 8px; border-radius: 4px; margin-top: 12px; overflow: hidden; background: color-mix(in oklab, var(--positive) 20%, var(--surface)); }
+.meter div { height: 100%; width: 0; background: var(--positive); }
+.facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 16px; }
+.facts dt { color: var(--quiet); }
+.facts dd { font-size: 20px; font-weight: 600; }
+.pair { display: grid; gap: 16px; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+@media (max-width: 760px) { .pair { grid-template-columns: minmax(0, 1fr); } }
+svg { display: block; width: 100%; height: auto; margin-top: 12px; }
+svg text { fill: var(--quiet); font-size: 11px; font-variant-numeric: tabular-nums; }
+.key { display: flex; align-items: center; gap: 8px; margin-top: 8px; color: var(--quiet); font-size: 12px; }
+.key i { width: 120px; height: 8px; border-radius: 4px; background: linear-gradient(to right in oklab, var(--negative), var(--zero), var(--positive)); }
+code { font: 13px/1.6 ui-monospace, monospace; overflow-wrap: anywhere; display: block; margin: 8px 0 12px; }
+button { font: inherit; color: inherit; background: var(--surface); border: 1px solid var(--axis); border-radius: 6px; padding: 4px 12px; cursor: pointer; }
+button:focus-visible, summary:focus-visible { outline: 2px solid var(--positive); outline-offset: 2px; }
+table { border-collapse: collapse; margin-top: 8px; font-variant-numeric: tabular-nums; }
+th, td { text-align: right; padding: 2px 16px 2px 0; }
+th { color: var(--quiet); font-weight: 400; }
+.scroll { max-height: 320px; overflow: auto; }
+summary { cursor: pointer; }
+#tip { position: fixed; pointer-events: none; background: var(--ink); color: var(--surface); padding: 4px 8px; border-radius: 4px; font-size: 12px; white-space: pre; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>det-topo-evo</h1>
+    <span id="status" class="quiet" role="status">connecting</span>
+  </header>
+
+  <section class="card" aria-label="Score">
+    <div class="quiet">Score</div>
+    <div class="hero" id="score">–</div>
+    <div class="quiet" id="of">&nbsp;</div>
+    <div class="meter"><div id="fill"></div></div>
+  </section>
+
+  <dl class="card facts" id="facts"></dl>
+
+  <div class="pair">
+    <section class="card">
+      <h2>Edge weights</h2>
+      <div class="quiet">Row: from. Column: to. A dot means no edge.</div>
+      <svg id="matrix" role="img" aria-label="Edge weights; the same data is in the table below"></svg>
+      <div class="key">−1,000 <i></i> +1,000</div>
+    </section>
+    <section class="card">
+      <h2>Score since generation 0</h2>
+      <svg id="chart" viewBox="0 0 520 300" role="img" aria-label="Score over generations"></svg>
+      <h2 style="margin-top:16px">Latest changes</h2>
+      <table><thead><tr><th>Generation<th>Edge<th>Before<th>After</thead><tbody id="changes"></tbody></table>
+    </section>
+  </div>
+
+  <section class="card">
+    <h2>Check this state yourself</h2>
+    <div class="quiet">This command recomputes the run up to the generation shown and fails if the hash differs.</div>
+    <code id="replay">–</code>
+    <button id="copy" type="button">Copy command</button>
+  </section>
+
+  <details class="card" id="table">
+    <summary>All edges as a table</summary>
+    <div class="scroll"><table><thead><tr><th>From<th>To<th>Weight</thead><tbody id="edges"></tbody></table></div>
+  </details>
+</main>
+<div id="tip" hidden></div>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const number = n => n.toLocaleString("en-US");
+const signed = w => w === null ? "none" : (w > 0 ? "+" : "") + number(w);
+const svg = (parent, tag, attributes, text) => {
+  const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [k, v] of Object.entries(attributes)) el.setAttribute(k, v);
+  if (text !== undefined) el.textContent = text;
+  return parent.appendChild(el);
+};
+const rows = (body, data) => body.replaceChildren(...data.map(cells => {
+  const tr = document.createElement("tr");
+  for (const cell of cells) tr.insertCell().textContent = cell;
+  return tr;
+}));
+
+function tip(event, text) {
+  const box = $("tip");
+  box.hidden = !text;
+  if (!text) return;
+  box.textContent = text;
+  const x = Math.min(event.clientX + 12, innerWidth - box.offsetWidth - 8);
+  const y = Math.min(event.clientY + 12, innerHeight - box.offsetHeight - 8);
+  box.style.left = x + "px";
+  box.style.top = y + "px";
+}
+
+let state = null;
+
+// ---- matrix: built once per size, then only recoloured ----
+const CELL = 20;
+// The grid is scaled to fit, so label sizes follow its size to look the same on screen.
+let cells = [], label = 0;
+
+function buildMatrix(nodes) {
+  const el = $("matrix"), font = nodes * CELL * 0.028;
+  label = nodes * CELL * 0.1;
+  const size = label + nodes * CELL;
+  el.replaceChildren();
+  el.setAttribute("viewBox", `0 0 ${size} ${size}`);
+  el.style.maxWidth = Math.max(size, 420) + "px";
+  const every = nodes > 24 ? 4 : 1;
+  for (let i = 0; i < nodes; i += every) {
+    const middle = label + i * CELL + CELL / 2, style = `font-size:${font}px`;
+    svg(el, "text", { x: middle, y: label - font, "text-anchor": "middle", style }, i);
+    svg(el, "text", { x: label - font, y: middle + font * 0.36, "text-anchor": "end", style }, i);
+  }
+  cells = Array.from({ length: nodes * nodes }, () => svg(el, "rect", {}));
+}
+
+function paintMatrix(s) {
+  if (cells.length !== s.nodes ** 2) buildMatrix(s.nodes);
+  const weights = new Map(s.edges.map(([from, to, w]) => [from * s.nodes + to, w]));
+  cells.forEach((rect, i) => {
+    const w = weights.get(i), size = w === undefined ? 3 : CELL - 2, inset = (CELL - size) / 2;
+    rect.setAttribute("x", label + (i % s.nodes) * CELL + inset);
+    rect.setAttribute("y", label + Math.floor(i / s.nodes) * CELL + inset);
+    rect.setAttribute("width", size);
+    rect.setAttribute("height", size);
+    rect.setAttribute("rx", w === undefined ? 1.5 : 2);
+    rect.style.fill = w === undefined ? "var(--axis)"
+      : `color-mix(in oklab, var(--${w < 0 ? "negative" : "positive"}) ${Math.abs(w) / 10}%, var(--zero))`;
+  });
+}
+
+$("matrix").addEventListener("pointermove", event => {
+  if (!state) return;
+  const at = new DOMPoint(event.clientX, event.clientY).matrixTransform($("matrix").getScreenCTM().inverse());
+  const to = Math.floor((at.x - label) / CELL), from = Math.floor((at.y - label) / CELL);
+  if (Math.min(to, from) < 0 || Math.max(to, from) >= state.nodes) return tip(event, "");
+  const edge = state.edges.find(e => e[0] === from && e[1] === to);
+  tip(event, `${from} → ${to}\n${edge ? signed(edge[2]) : from === to ? "self-loops are not allowed" : "no edge"}`);
+});
+
+// ---- chart: the whole run against the ceiling ----
+const PLOT = { left: 48, right: 508, top: 24, bottom: 272 };
+const lastGeneration = s => Math.max(1, s.generation);
+const chartX = (s, g) => PLOT.left + (PLOT.right - PLOT.left) * g / lastGeneration(s);
+const chartY = (s, v) => PLOT.bottom - (PLOT.bottom - PLOT.top) * v / s.ceiling;
+const series = s => [...s.history.points.map((v, i) => [i * s.history.stride, v]), [s.generation, s.score]];
+
+function cleanStep(max) {
+  const power = 10 ** Math.floor(Math.log10(max / 3));
+  return power * [1, 2, 5, 10].find(m => max / (power * m) <= 4.5);
+}
+
+function paintChart(s) {
+  const el = $("chart");
+  el.replaceChildren();
+  const step = cleanStep(s.ceiling);
+  for (let v = 0; v < s.ceiling; v += step) {
+    const y = chartY(s, v);
+    svg(el, "line", { x1: PLOT.left, x2: PLOT.right, y1: y, y2: y, style: `stroke:var(--${v ? "hairline" : "axis"})` });
+    if (y - PLOT.top > 12) svg(el, "text", { x: PLOT.left - 6, y: y + 4, "text-anchor": "end" }, number(v));
+  }
+  svg(el, "line", { x1: PLOT.left, x2: PLOT.right, y1: PLOT.top, y2: PLOT.top, "stroke-width": 1.5, "stroke-dasharray": "6 4", style: "stroke:var(--quiet)" });
+  svg(el, "text", { x: PLOT.right, y: PLOT.top - 8, "text-anchor": "end" }, `Maximum ${number(s.ceiling)}`);
+  svg(el, "text", { x: PLOT.left, y: PLOT.bottom + 18 }, "0");
+  svg(el, "text", { x: PLOT.right, y: PLOT.bottom + 18, "text-anchor": "end" }, `generation ${number(s.generation)}`);
+  const d = series(s).map(([g, v], i) => `${i ? "L" : "M"}${chartX(s, g).toFixed(1)} ${chartY(s, v).toFixed(1)}`).join("");
+  svg(el, "path", { d, fill: "none", "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round", style: "stroke:var(--positive)" });
+  svg(el, "circle", { cx: chartX(s, s.generation), cy: chartY(s, s.score), r: 4, "stroke-width": 2, style: "fill:var(--positive);stroke:var(--surface)" });
+  if (hover !== null) paintCrosshair(s);
+}
+
+let hover = null;
+function nearest(s) {
+  const wanted = (hover - PLOT.left) / (PLOT.right - PLOT.left) * lastGeneration(s);
+  return series(s).reduce((a, b) => Math.abs(b[0] - wanted) < Math.abs(a[0] - wanted) ? b : a);
+}
+function paintCrosshair(s) {
+  const [g, v] = nearest(s), x = chartX(s, g);
+  svg($("chart"), "line", { x1: x, x2: x, y1: PLOT.top, y2: PLOT.bottom, style: "stroke:var(--axis)" });
+  svg($("chart"), "circle", { cx: x, cy: chartY(s, v), r: 4, "stroke-width": 2, style: "fill:var(--positive);stroke:var(--surface)" });
+}
+$("chart").addEventListener("pointermove", event => {
+  if (!state) return;
+  hover = new DOMPoint(event.clientX, event.clientY).matrixTransform($("chart").getScreenCTM().inverse()).x;
+  paintChart(state);
+  const [g, v] = nearest(state);
+  tip(event, `generation ${number(g)}\nscore ${number(v)}\nmaximum ${number(state.ceiling)}`);
+});
+for (const id of ["matrix", "chart"]) $(id).addEventListener("pointerleave", event => {
+  hover = null;
+  tip(event, "");
+  if (state) paintChart(state);
+});
+
+// ---- everything else ----
+function paintEdges() {
+  if (state && $("table").open) rows($("edges"), state.edges.map(([from, to, w]) => [from, to, signed(w)]));
+}
+$("table").addEventListener("toggle", paintEdges);
+
+$("copy").addEventListener("click", async () => {
+  let label = "Copied";
+  try { await navigator.clipboard.writeText($("replay").textContent); }
+  catch { getSelection().selectAllChildren($("replay")); label = "Selected: press Ctrl+C"; }
+  $("copy").textContent = label;
+  setTimeout(() => { $("copy").textContent = "Copy command"; }, 1500);
+});
+
+function phase(s) {
+  if (s.phase === "finished") return "■ finished: maximum reached";
+  if (s.phase === "paused") return "‖ paused";
+  return `▶ running at ${s.speed}/s` + (s.measured_speed === null ? "" : ` (measured ${Math.round(s.measured_speed)})`);
+}
+
+function paint(s) {
+  $("score").textContent = number(s.score);
+  $("of").textContent = `${s.percent.toFixed(1)}% of the maximum possible, ${number(s.ceiling)}`;
+  $("fill").style.width = s.percent + "%";
+  $("facts").replaceChildren(...[
+    ["Generation", number(s.generation)],
+    ["Accepted", number(s.accepted)],
+    ["Since last change", number(s.since_last_change)],
+    ["Edges", `${number(s.edges.length)} of ${number(s.edge_limit)}`],
+    ["Nodes reached", `${s.nodes_reached} of ${s.nodes}`],
+  ].map(([name, value]) => {
+    const div = document.createElement("div");
+    div.append(Object.assign(document.createElement("dt"), { textContent: name }),
+               Object.assign(document.createElement("dd"), { textContent: value }));
+    return div;
+  }));
+  paintMatrix(s);
+  paintChart(s);
+  rows($("changes"), s.changes.slice(0, 5).map(c => [number(c.generation), `${c.from} → ${c.to}`, signed(c.before), signed(c.after)]));
+  // Leave the command alone while someone is selecting it.
+  if (!getSelection().containsNode($("replay"), true) || getSelection().isCollapsed) $("replay").textContent = s.replay;
+  paintEdges();
+}
+
+async function poll() {
+  const status = $("status");
+  try {
+    const reply = await fetch("/api/state", { signal: AbortSignal.timeout(3000) });
+    if (!reply.ok) throw new Error(reply.status);
+    state = await reply.json();
+    status.textContent = phase(state);
+    status.classList.remove("lost");
+    paint(state);
+  } catch (error) {
+    status.textContent = state ? `connection lost; showing generation ${number(state.generation)}` : "cannot reach the run";
+    status.classList.add("lost");
+    console.error(error);
+  }
+  setTimeout(poll, status.classList.contains("lost") ? 1000 : 250);
+}
+poll();
+</script>
+</body>
+</html>

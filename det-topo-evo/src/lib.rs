@@ -1,5 +1,8 @@
 use std::collections::BTreeSet;
 
+/// Mutations keep every weight within `-MAX_WEIGHT_MILLI..=MAX_WEIGHT_MILLI`.
+pub const MAX_WEIGHT_MILLI: i32 = 1000;
+
 /// Deterministic 64-bit SplitMix64 PRNG so topology mutations are reproducible
 /// across platforms and threads without global state.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -152,7 +155,7 @@ pub fn mutate_topology(
             if let Some(existing) = next.edges.iter().nth(rng.next_index(next.edges.len())).copied()
             {
                 let delta = (rng.next_u64() % 401) as i32 - 200;
-                let updated_weight = existing.weight_milli.saturating_add(delta).clamp(-1000, 1000);
+                let updated_weight = existing.weight_milli.saturating_add(delta).clamp(-MAX_WEIGHT_MILLI, MAX_WEIGHT_MILLI);
                 let _ = next.add_edge(existing.from, existing.to, updated_weight)?;
             }
         }
@@ -181,6 +184,51 @@ pub fn score_topology(genome: &TopologyGenome) -> i64 {
     coverage_bonus + (weight_sum / 10) - sparsity_penalty
 }
 
+/// The highest score a graph of this size can have: every node reached, and every possible edge
+/// present at full weight. An edge costs 25 and earns at most 100, so more edges are always better.
+///
+/// This is a bound, not a promise: evolution accepts one mutation at a time and can settle below it.
+pub fn score_ceiling(node_count: usize) -> i64 {
+    if node_count < 2 {
+        return 0;
+    }
+    let n = node_count as i64;
+    n * 250 + n * (n - 1) * (i64::from(MAX_WEIGHT_MILLI) / 10 - 25)
+}
+
+/// Runs one generation and returns the winner, or `None` if no candidate beat `best`.
+///
+/// The outcome depends only on the arguments, so any generation of a run can be recomputed.
+/// Equal scores are decided by the larger `structural_hash()`.
+pub fn evolve_generation(
+    best: &TopologyGenome,
+    seed: u64,
+    candidates_per_gen: usize,
+    generation: u64,
+) -> Result<Option<TopologyGenome>, TopologyError> {
+    let mut winner: Option<TopologyGenome> = None;
+    let mut top_score = score_topology(best);
+
+    for cand in 0..candidates_per_gen.max(1) {
+        let mixed_seed = seed
+            ^ generation.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ (cand as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        let mut rng = SplitMix64::new(mixed_seed);
+        let candidate = mutate_topology(best, &mut rng)?;
+        let score = score_topology(&candidate);
+
+        let leader = winner.as_ref().unwrap_or(best);
+        if score > top_score
+            || (score == top_score && candidate.structural_hash() > leader.structural_hash())
+        {
+            top_score = score;
+            winner = Some(candidate);
+        }
+    }
+
+    Ok(winner)
+}
+
 /// Runs a deterministic evolutionary loop for `generations` steps, keeping the highest-scoring
 /// topology at each step with tie-breaking by `structural_hash()`.
 pub fn evolve_topology(
@@ -190,34 +238,11 @@ pub fn evolve_topology(
     generations: usize,
 ) -> Result<TopologyGenome, TopologyError> {
     let mut best = initial;
-    let mut best_score = score_topology(&best);
-
     for generation in 0..generations {
-        let mut gen_best = best.clone();
-        let mut gen_best_score = best_score;
-
-        for cand in 0..candidates_per_gen.max(1) {
-            let mixed_seed = seed
-                ^ ((generation as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
-                ^ ((cand as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
-            let mut rng = SplitMix64::new(mixed_seed);
-            let candidate = mutate_topology(&best, &mut rng)?;
-            let candidate_score = score_topology(&candidate);
-
-            let is_better = candidate_score > gen_best_score
-                || (candidate_score == gen_best_score
-                    && candidate.structural_hash() > gen_best.structural_hash());
-
-            if is_better {
-                gen_best = candidate;
-                gen_best_score = candidate_score;
-            }
+        if let Some(winner) = evolve_generation(&best, seed, candidates_per_gen, generation as u64)? {
+            best = winner;
         }
-
-        best = gen_best;
-        best_score = gen_best_score;
     }
-
     Ok(best)
 }
 
@@ -286,4 +311,157 @@ mod tests {
             assert!(out.is_ok(), "seed {seed}: {out:?}");
         }
     }
+
+    /// Hashes recorded before `evolve_generation` was split out of `evolve_topology`.
+    /// If one changes, every published replay command stops matching.
+    #[test]
+    fn trajectories_match_the_recorded_hashes() {
+        for (nodes, seed, candidates, generations, hash) in [
+            (6, 0x5EED_2026, 8, 12, 0xcbb5_95b3_f7df_8187),
+            (12, 0x5EED_2026, 8, 500, 0x1be9_d180_6e19_0be3),
+            (3, 7, 1, 2000, 0x3933_f1f1_55b2_4fa2),
+            (2, 1, 4, 3000, 0x7ae7_43e3_c9d8_50df),
+        ] {
+            let start = TopologyGenome::new(nodes).unwrap();
+            let out = evolve_topology(start, seed, candidates, generations).unwrap();
+            assert_eq!(out.structural_hash(), hash, "{nodes} nodes, seed {seed:#x}");
+        }
+    }
+
+    #[test]
+    fn ceiling_is_the_score_of_a_full_graph_at_full_weight() {
+        for nodes in 1..8 {
+            let mut g = TopologyGenome::new(nodes).unwrap();
+            for from in 0..nodes {
+                for to in (0..nodes).filter(|&to| to != from) {
+                    g.add_edge(from, to, MAX_WEIGHT_MILLI).unwrap();
+                }
+            }
+            assert_eq!(score_topology(&g), score_ceiling(nodes));
+        }
+    }
+}
+
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TieBreakMode {
+    #[default]
+    ScoreOnly,
+    TotalWeightFirst,
+}
+
+pub fn compare_score_and_weight(
+    a_score: i64,
+    a_weight: u64,
+    a_id: u32,
+    b_score: i64,
+    b_weight: u64,
+    b_id: u32,
+    mode: TieBreakMode,
+) -> core::cmp::Ordering {
+    match a_score.cmp(&b_score) {
+        core::cmp::Ordering::Equal => match mode {
+            TieBreakMode::ScoreOnly => a_id.cmp(&b_id),
+            TieBreakMode::TotalWeightFirst => a_weight
+                .cmp(&b_weight)
+                .then_with(|| a_id.cmp(&b_id)),
+        },
+        other => other,
+    }
+}
+
+pub fn total_weight_milli(genome: &TopologyGenome) -> i64 {
+    genome.edges.iter().map(|e| e.weight_milli as i64).sum()
+}
+
+pub fn prefers_candidate(
+    candidate: &TopologyGenome,
+    candidate_score: i64,
+    leader: &TopologyGenome,
+    leader_score: i64,
+    mode: TieBreakMode,
+) -> bool {
+    if candidate_score != leader_score {
+        return candidate_score > leader_score;
+    }
+    match mode {
+        TieBreakMode::ScoreOnly => candidate.structural_hash() > leader.structural_hash(),
+        TieBreakMode::TotalWeightFirst => {
+            let cw = total_weight_milli(candidate);
+            let lw = total_weight_milli(leader);
+            if cw != lw {
+                cw > lw
+            } else {
+                candidate.structural_hash() > leader.structural_hash()
+            }
+        }
+
+}
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ruleset {
+    V1Legacy,
+    V2WeightFirst,
+}
+
+impl Ruleset {
+    pub const fn number(self) -> u32 {
+        match self {
+            Self::V1Legacy => 1,
+            Self::V2WeightFirst => 2,
+        }
+    }
+
+    pub fn from_number(n: u32) -> Result<Self, String> {
+        match n {
+            1 => Ok(Self::V1Legacy),
+            2 => Ok(Self::V2WeightFirst),
+            other => Err(format!(
+                "unsupported ruleset version: {other} (expected 1 or 2)"
+            )),
+        }
+    }
+
+    pub const fn tie_break_mode(self) -> TieBreakMode {
+        match self {
+            Self::V1Legacy => TieBreakMode::ScoreOnly,
+            Self::V2WeightFirst => TieBreakMode::TotalWeightFirst,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Receipt {
+    pub seed: u64,
+    pub generations: u64,
+    pub final_score: i64,
+    pub final_hash: u64,
+    pub ruleset: Option<u32>,
+}
+
+impl Receipt {
+    pub fn effective_ruleset(&self) -> Result<Ruleset, String> {
+        match self.ruleset {
+            None => Ok(Ruleset::V1Legacy),
+            Some(v) => Ruleset::from_number(v),
+        }
+    }
+}
+
+pub fn resolve_verify_ruleset(
+    receipt: &Receipt,
+    cli_ruleset: Option<u32>,
+) -> Result<Ruleset, String> {
+    let receipt_ruleset = receipt.effective_ruleset()?;
+    if let Some(requested) = cli_ruleset {
+        let requested_ruleset = Ruleset::from_number(requested)?;
+        if requested_ruleset != receipt_ruleset {
+            return Err(format!(
+                "ruleset mismatch: receipt records ruleset {}, got --rules {}",
+                receipt_ruleset.number(),
+                requested_ruleset.number()
+            ));
+        }
+    }
+    Ok(receipt_ruleset)
 }
