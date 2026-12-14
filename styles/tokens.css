@@ -1,0 +1,31 @@
+/* DEBT STATUS: CLEAN */
+/* DECISION RECORD: Centralized custom properties establish a single source of truth for fluid typography, harmonic spacing, and high-contrast surfaces. */
+:root {
+  --surface-canvas-primary: #0f1115;
+  --surface-elevated-card: #171a21;
+  --surface-elevated-hover: #1e232d;
+  --ink-primary-high-contrast: #f4f6fa;
+  --ink-secondary-muted: #adb5c4;
+  --accent-signal-amber: #e6a84c;
+  --accent-signal-amber-ink: #12100c;
+  --hairline-border-subtle: rgba(244, 246, 250, 0.14);
+  --hairline-border-strong: rgba(230, 168, 76, 0.55);
+
+  --font-sans-editorial: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-mono-telemetry: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, monospace;
+
+  --space-unit-xs: clamp(0.5rem, 0.4rem + 0.25vw, 0.75rem);
+  --space-unit-sm: clamp(0.75rem, 0.65rem + 0.5vw, 1.125rem);
+  --space-unit-md: clamp(1.25rem, 1rem + 1vw, 2rem);
+  --space-unit-lg: clamp(2.5rem, 2rem + 2.5vw, 4.5rem);
+  --space-unit-xl: clamp(4rem, 3rem + 4.5vw, 8rem);
+
+  --type-scale-display: clamp(2.25rem, 1.5rem + 3.4vw, 4.5rem);
+  --type-scale-heading: clamp(1.5rem, 1.2rem + 1.4vw, 2.35rem);
+  --type-scale-body: clamp(1rem, 0.95rem + 0.25vw, 1.125rem);
+  --type-scale-micro: 0.8125rem;
+
+  --radius-card-frame: 14px;
+  --radius-pill-control: 999px;
+  --measure-max-width: 1180px;
+}

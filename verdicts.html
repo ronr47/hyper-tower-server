@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<!-- DECISION RECORD: A separate page from the Kestrel showcase, served by `verify --serve`. No inline script or style, so the server can forbid both. -->
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="dark" />
+  <title>Verdicts — Hyper Tower</title>
+  <link rel="stylesheet" href="./styles/tokens.css" />
+  <link rel="stylesheet" href="./styles/layout.css" />
+  <link rel="stylesheet" href="./styles/verdicts.css" />
+  <script type="module" src="./src/verdicts.js"></script>
+</head>
+<body>
+  <a class="skip-link-to-main-content" href="#verdict-content">Skip to verdicts</a>
+
+  <header class="site-top-bar">
+    <div class="verdict-frame verdict-top-bar">
+      <span class="brand-wordmark">HYPER TOWER // VERDICTS</span>
+      <div class="verdict-status">
+        <a class="verdict-log-link" href="#verdict-log" data-log-link>Checking the log…</a>
+        <span class="verdict-freshness" data-freshness>Loading…</span>
+      </div>
+    </div>
+  </header>
+
+  <div class="verdict-frame verdict-page">
+    <nav class="verdict-rail" aria-labelledby="rail-heading">
+      <h2 class="verdict-rail-heading" id="rail-heading">Recent runs</h2>
+      <ul class="verdict-runs" data-runs></ul>
+    </nav>
+
+    <main class="verdict-content" id="verdict-content" tabindex="-1">
+      <p class="verdict-notice" role="alert" data-notice hidden></p>
+
+      <div class="verdict-headline">
+        <div>
+          <h1 class="verdict-outcome" data-heading>Loading verdicts…</h1>
+          <p class="verdict-run-line" data-run-line></p>
+        </div>
+        <label class="verdict-filter" data-filter-label hidden>
+          <span>Filter <kbd>/</kbd></span>
+          <input type="search" autocomplete="off" spellcheck="false" data-filter />
+        </label>
+      </div>
+
+      <div class="verdict-mix" data-mix hidden></div>
+      <ul class="verdict-warnings" data-warnings hidden></ul>
+      <div class="verdict-groups" data-groups></div>
+
+      <section class="verdict-log" id="verdict-log" aria-labelledby="log-heading" tabindex="-1">
+        <h2 id="log-heading" class="verdict-log-heading">Verdict log</h2>
+        <div data-log role="status">Checking…</div>
+      </section>
+
+      <noscript><p class="verdict-notice">This page needs JavaScript to load the verdicts.</p></noscript>
+    </main>
+  </div>
+</body>
+</html>

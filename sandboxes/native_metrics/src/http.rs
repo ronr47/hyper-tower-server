@@ -3,9 +3,13 @@ use std::fs::File;
 use std::io::Read;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{watch, Semaphore};
+use tokio::time::{sleep, timeout};
+
+use crate::topology::{monotonic_ms, TopologyView};
 
 pub struct StackBuf<const N: usize> {
     pub buf: [u8; N],
@@ -95,63 +99,280 @@ fn write_telemetry_json<const N: usize>(out: &mut StackBuf<N>, daemon_ticks: u64
     );
 }
 
-pub async fn run_http_server(bind_addr: &str, shared_counter: Arc<AtomicU64>) -> std::io::Result<()> {
+const MAX_REQUEST_BYTES: usize = 8 * 1024;
+const CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Each open stream holds a connection, so there is a limit.
+const MAX_STREAMS: usize = 32;
+/// Streams skip snapshots that arrive faster than this; the newest one is always sent.
+const STREAM_INTERVAL: Duration = Duration::from_millis(100);
+const STREAM_KEEPALIVE: Duration = Duration::from_secs(10);
+
+struct Context {
+    counter: Arc<AtomicU64>,
+    topology: watch::Receiver<TopologyView>,
+    streams: Semaphore,
+}
+
+pub async fn run_http_server(
+    bind_addr: &str,
+    shared_counter: Arc<AtomicU64>,
+    topology: watch::Receiver<TopologyView>,
+) -> std::io::Result<()> {
     let listener = TcpListener::bind(bind_addr).await?;
     println!("[+] Telemetry HTTP/JSON endpoint listening on http://{}", bind_addr);
+    serve(listener, shared_counter, topology).await
+}
 
+async fn serve(
+    listener: TcpListener,
+    counter: Arc<AtomicU64>,
+    topology: watch::Receiver<TopologyView>,
+) -> std::io::Result<()> {
+    let context = Arc::new(Context { counter, topology, streams: Semaphore::new(MAX_STREAMS) });
     loop {
-        let (mut socket, _) = listener.accept().await?;
-        let counter = shared_counter.clone();
+        let (socket, _) = listener.accept().await?;
+        let context = context.clone();
+        // A client that stalls or hangs up only ends its own task.
+        tokio::spawn(async move { drop(answer(socket, &context).await) });
+    }
+}
 
-        tokio::spawn(async move {
-            let mut buf = [0u8; 2048];
-            let Ok(n) = socket.read(&mut buf).await else { return };
-            if n == 0 { return; }
+async fn send(socket: &mut TcpStream, bytes: &[u8]) -> std::io::Result<()> {
+    timeout(CLIENT_TIMEOUT, socket.write_all(bytes)).await?
+}
 
-            let req = core::str::from_utf8(&buf[..n]).unwrap_or("");
-            let mut parts = req.lines().next().unwrap_or("").split_whitespace();
-            let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or("/"));
+async fn read_request(socket: &mut TcpStream) -> std::io::Result<Vec<u8>> {
+    let mut request = Vec::with_capacity(1024);
+    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+        let n = socket.read_buf(&mut request).await?;
+        if n == 0 || request.len() > MAX_REQUEST_BYTES {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+    }
+    Ok(request)
+}
 
-            let origin = req.lines().find_map(|line| {
-                let (k, v) = line.split_once(':')?;
-                if k.eq_ignore_ascii_case("Origin") { Some(v.trim()) } else { None }
-            }).unwrap_or("https://saltobo.com");
+async fn answer(mut socket: TcpStream, context: &Context) -> std::io::Result<()> {
+    let request = timeout(CLIENT_TIMEOUT, read_request(&mut socket)).await??;
+    let req = core::str::from_utf8(&request).unwrap_or("");
+    let mut parts = req.lines().next().unwrap_or("").split_whitespace();
+    let (method, target) = (parts.next().unwrap_or(""), parts.next().unwrap_or("/"));
+    let path = target.split('?').next().unwrap_or("/");
 
-            let allowed = match origin {
-                "https://saltobo.com" | "https://www.saltobo.com" | "http://localhost:5173" => origin,
-                _ => "https://saltobo.com",
-            };
+    let origin = req.lines().find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        if k.eq_ignore_ascii_case("Origin") { Some(v.trim()) } else { None }
+    }).unwrap_or("https://saltobo.com");
 
-            let mut resp = StackBuf::<1536>::new();
-            if method == "OPTIONS" {
-                let _ = write!(
-                    resp,
-                    "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: {}\r\nAccess-Control-Allow-Methods: GET, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nAccess-Control-Max-Age: 86400\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    allowed
-                );
-                let _ = socket.write_all(resp.as_bytes()).await;
-                return;
+    let allowed = match origin {
+        "https://saltobo.com" | "https://www.saltobo.com" | "http://localhost:5173" => origin,
+        _ => "https://saltobo.com",
+    };
+
+    let mut resp = StackBuf::<1536>::new();
+    if method == "OPTIONS" {
+        let _ = write!(
+            resp,
+            "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: {}\r\nAccess-Control-Allow-Methods: GET, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nAccess-Control-Max-Age: 86400\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            allowed
+        );
+        return send(&mut socket, resp.as_bytes()).await;
+    }
+
+    let mut body = StackBuf::<1024>::new();
+    let status = match (method, path) {
+        ("GET" | "HEAD", "/telemetry" | "/" | "/health") => {
+            write_telemetry_json(&mut body, context.counter.load(Ordering::Relaxed));
+            "200 OK"
+        }
+        ("GET" | "HEAD", "/api/topology/snapshot" | "/topology") => {
+            let view = *context.topology.borrow();
+            let _ = view.write_snapshot_json(&mut body, monotonic_ms());
+            "200 OK"
+        }
+        ("GET" | "HEAD", "/api/topology/health") => {
+            let view = *context.topology.borrow();
+            let _ = view.write_health_json(&mut body, monotonic_ms());
+            if view.is_healthy(monotonic_ms()) { "200 OK" } else { "503 Service Unavailable" }
+        }
+        ("GET", "/api/topology/stream") => match context.streams.try_acquire() {
+            Ok(_place) => return stream(&mut socket, context.topology.clone(), allowed).await,
+            Err(_) => {
+                let _ = body.write_str("{\"error\":\"too_many_streams\"}");
+                "503 Service Unavailable"
             }
+        },
+        _ => {
+            let _ = body.write_str("{\"error\":\"not_found\"}");
+            "404 Not Found"
+        }
+    };
 
-            let mut body = StackBuf::<512>::new();
-            let status = match (method, path) {
-                ("GET", "/telemetry") | ("GET", "/") | ("GET", "/health") => {
-                    write_telemetry_json(&mut body, counter.load(Ordering::Relaxed));
-                    "200 OK"
-                }
-                _ => {
-                    let _ = body.write_str("{\"error\":\"not_found\"}");
-                    "404 Not Found"
-                }
-            };
+    let _ = write!(
+        resp,
+        "HTTP/1.1 {}\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: {}\r\nVary: Origin\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        status, allowed, body.len
+    );
+    send(&mut socket, resp.as_bytes()).await?;
+    if method != "HEAD" {
+        send(&mut socket, body.as_bytes()).await?;
+    }
+    Ok(())
+}
 
-            let _ = write!(
-                resp,
-                "HTTP/1.1 {}\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: {}\r\nVary: Origin\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                status, allowed, body.len
-            );
-            let _ = socket.write_all(resp.as_bytes()).await;
-            let _ = socket.write_all(body.as_bytes()).await;
-        });
+/// Server-Sent Events: a `snapshot` event whenever there is a newer one. Slow clients skip some.
+async fn stream(
+    socket: &mut TcpStream,
+    mut topology: watch::Receiver<TopologyView>,
+    allowed: &str,
+) -> std::io::Result<()> {
+    let mut head = StackBuf::<512>::new();
+    let _ = write!(
+        head,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nAccess-Control-Allow-Origin: {}\r\nVary: Origin\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        allowed
+    );
+    send(socket, head.as_bytes()).await?;
+    loop {
+        let view = *topology.borrow_and_update();
+        if view.snapshot.is_some() {
+            let mut event = StackBuf::<1280>::new();
+            let _ = write!(event, "event: snapshot\nid: {}\ndata: ", view.seq);
+            let _ = view.write_snapshot_json(&mut event, monotonic_ms());
+            let _ = event.write_str("\n\n");
+            send(socket, event.as_bytes()).await?;
+        }
+        sleep(STREAM_INTERVAL).await;
+        loop {
+            match timeout(STREAM_KEEPALIVE, topology.changed()).await {
+                Ok(Ok(())) => break,
+                // The watcher is gone, so nothing will ever change again.
+                Ok(Err(_)) => return Ok(()),
+                // Also how a client that has left is noticed while nothing changes.
+                Err(_) => send(socket, b": keep-alive\n\n").await?,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stack_buf_truncates_and_reports_overflow() {
+        let mut b = StackBuf::<4>::new();
+        assert!(b.write_str("ab").is_ok());
+        assert!(b.write_str("cd").is_ok());
+        assert!(b.write_str("").is_ok());
+        assert!(b.write_str("e").is_err());
+        assert_eq!(b.as_bytes(), b"abcd");
+        let mut b = StackBuf::<4>::new();
+        assert!(b.write_str("abcdef").is_err());
+        assert_eq!(b.as_bytes(), b"abcd");
+        assert!(StackBuf::<0>::new().write_str("a").is_err());
+    }
+
+    #[test]
+    fn telemetry_reports_the_counter_and_fits_its_buffer() {
+        for ticks in [0, u64::MAX] {
+            let mut b = StackBuf::<512>::new();
+            write_telemetry_json(&mut b, ticks);
+            let s = core::str::from_utf8(b.as_bytes()).unwrap();
+            assert!(s.contains(&format!("\"daemon_ticks\": {ticks},")), "{s}");
+            assert!(s.ends_with('}'), "cut off: {s}");
+        }
+    }
+
+    // ---- topology routes ---------------------------------------------------
+
+    use crate::topology::tests::{sample, view_of};
+    use std::net::SocketAddr;
+
+    async fn start(view: TopologyView) -> (SocketAddr, watch::Sender<TopologyView>) {
+        let (sender, receiver) = watch::channel(view);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(serve(listener, Arc::new(AtomicU64::new(7)), receiver));
+        (address, sender)
+    }
+
+    async fn ask(address: SocketAddr, line: &str) -> (String, String) {
+        let mut s = TcpStream::connect(address).await.unwrap();
+        s.write_all(format!("{line} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes()).await.unwrap();
+        let mut reply = String::new();
+        timeout(Duration::from_secs(5), s.read_to_string(&mut reply)).await.unwrap().unwrap();
+        let (head, body) = reply.split_once("\r\n\r\n").unwrap();
+        (head.to_owned(), body.to_owned())
+    }
+
+    #[tokio::test]
+    async fn snapshot_is_served_and_head_matches_get() {
+        let (address, sender) = start(view_of(sample(418), 3)).await;
+        for path in ["/api/topology/snapshot", "/topology", "/topology?x=1"] {
+            let (head, body) = ask(address, &format!("GET {path}")).await;
+            assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+            assert!(head.contains(&format!("Content-Length: {}", body.len())));
+            for part in ["\"seq\":3,", "\"generation\":418,", "\"graph_hash\":\"0x", "\"freshness\":\"LIVE\""] {
+                assert!(body.contains(part), "{part} is missing from {body}");
+            }
+        }
+        for path in ["/api/topology/snapshot", "/api/topology/health", "/telemetry"] {
+            let (head, body) = ask(address, &format!("HEAD {path}")).await;
+            assert!(head.starts_with("HTTP/1.1 200 OK") && body.is_empty(), "{path}: {head}");
+            assert!(!head.contains("Content-Length: 0"));
+        }
+        // Reading changed nothing.
+        assert_eq!(sender.borrow().snapshot, Some(sample(418)));
+        assert!(ask(address, "GET /telemetry").await.1.contains("\"daemon_ticks\": 7,"));
+        assert!(ask(address, "POST /topology").await.0.starts_with("HTTP/1.1 404"));
+    }
+
+    #[tokio::test]
+    async fn without_a_snapshot_no_numbers_are_invented() {
+        let (address, _sender) = start(TopologyView::default()).await;
+        let (head, body) = ask(address, "GET /api/topology/snapshot").await;
+        assert!(head.starts_with("HTTP/1.1 200 OK"));
+        assert_eq!(body, "{\"freshness\":\"NO SNAPSHOT\",\"attached\":false,\"seq\":0}");
+        let (head, body) = ask(address, "GET /api/topology/health").await;
+        assert!(head.starts_with("HTTP/1.1 503"));
+        assert_eq!(body, "{\"attached\":false,\"stale\":true,\"last_seen_age_ms\":null}");
+    }
+
+    #[tokio::test]
+    async fn stalled_and_oversized_clients_do_not_block_others() {
+        let (address, _sender) = start(view_of(sample(1), 1)).await;
+        let mut stalled = Vec::new();
+        for _ in 0..50 {
+            let mut s = TcpStream::connect(address).await.unwrap();
+            s.write_all(b"GET /topo").await.unwrap();
+            stalled.push(s);
+        }
+        let mut big = TcpStream::connect(address).await.unwrap();
+        // The server may hang up before everything is written.
+        let _ = big.write_all(&vec![b'a'; MAX_REQUEST_BYTES * 4]).await;
+        let replies = (0..20).map(|_| tokio::spawn(ask(address, "GET /topology")));
+        for reply in replies.collect::<Vec<_>>() {
+            assert!(reply.await.unwrap().0.starts_with("HTTP/1.1 200 OK"));
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_sends_one_event_per_change() {
+        let (address, sender) = start(TopologyView::default()).await;
+        let mut s = TcpStream::connect(address).await.unwrap();
+        s.write_all(b"GET /api/topology/stream HTTP/1.1\r\n\r\n").await.unwrap();
+        let mut seen = String::new();
+        for seq in 1..=3u64 {
+            sleep(STREAM_INTERVAL * 2).await;
+            assert_eq!(seen.matches("event: snapshot").count() as u64, seq - 1);
+            sender.send_replace(view_of(sample(seq * 10), seq));
+            while !seen.contains(&format!("id: {seq}\n")) || !seen.ends_with("\n\n") {
+                let mut chunk = [0u8; 2048];
+                let n = timeout(Duration::from_secs(5), s.read(&mut chunk)).await.unwrap().unwrap();
+                seen += core::str::from_utf8(&chunk[..n]).unwrap();
+            }
+        }
+        assert!(seen.contains("text/event-stream") && seen.contains("\"generation\":30,"));
     }
 }
