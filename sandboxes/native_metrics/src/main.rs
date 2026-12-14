@@ -12,6 +12,7 @@ use std::sync::Arc;
 #[tokio::main]
 async fn main() {
     let mut serve_mode = false;
+    let mut shm_mode = false;
     let mut bind_buf = StackBuf::<64>::new();
     let _ = bind_buf.write_str("127.0.0.1:9100");
 
@@ -19,6 +20,8 @@ async fn main() {
     while let Some(arg) = args.next() {
         if arg == "--serve" {
             serve_mode = true;
+        } else if arg == "--shm" {
+            shm_mode = true;
         } else if arg == "--bind" {
             if let Some(val) = args.next() {
                 bind_buf.len = 0;
@@ -30,7 +33,7 @@ async fn main() {
 
     println!("=== Initializing Tokio Native Async Metrics Engine ===");
     let shared_counter = Arc::new(AtomicU64::new(0));
-    let mut daemon = AsyncMetricsDaemon::new(shared_counter.clone());
+    let mut daemon = AsyncMetricsDaemon::with_shm_mode(shared_counter.clone(), shm_mode);
     println!("Async Daemon worker initialized safely onto multi-threaded runtime.");
 
     if serve_mode {
