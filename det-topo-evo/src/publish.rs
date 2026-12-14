@@ -94,6 +94,7 @@ fn describe(view: &View, run_id: u64, leaving: bool) -> Snapshot {
         edges: run.genome.edges.len() as u64,
         max_edges: run.edge_limit() as u64,
         candidates: run.params.candidates as u64,
+        rules: run.params.rules.number().into(),
         state: match view.phase() {
             "finished" => RunState::Completed,
             _ if leaving => RunState::Stopped,

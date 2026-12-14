@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
+use det_topo_evo::Ruleset;
 use publish::Publisher;
 use run::{Params, Run, Stage, MAX_SPEED};
 
@@ -32,6 +33,7 @@ The run
   --seed N          decimal or 0x hex (default 0x5eed2026)
   --nodes N         2 to 64 (default 12)
   --candidates N    tried per generation, 1 to 1024 (default 8)
+  --rules N         equal scores: 1 = larger hash wins (default), 2 = heavier graph wins
 
 Watching it
   --speed N         generations per second, 1 to 1000 (default 20)
@@ -66,7 +68,7 @@ fn parse_u64(text: &str) -> Option<u64> {
 /// `None` means the user asked for help.
 fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Options>, String> {
     let mut options = Options {
-        params: Params { seed: 0x5EED_2026, nodes: 12, candidates: 8 },
+        params: Params { seed: 0x5EED_2026, nodes: 12, candidates: 8, rules: Ruleset::V1Legacy },
         speed: 20,
         bind: "127.0.0.1:9177".into(),
         headless: false,
@@ -88,6 +90,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Options>, Stri
             "--candidates" => {
                 options.params.candidates = number(value()?, 1, MAX_CANDIDATES as u64)? as usize;
             }
+            "--rules" => options.params.rules = Ruleset::from_number(number(value()?, 1, 2)? as u32)?,
             "--speed" => options.speed = number(value()?, 1, MAX_SPEED.into())? as u32,
             "--bind" => options.bind = value()?,
             "--headless" => options.headless = true,
@@ -225,20 +228,23 @@ mod tests {
 
     #[test]
     fn a_replay_command_parses_back_to_the_same_run() {
-        let run = Run::replay(Params { seed: u64::MAX, nodes: 5, candidates: 3 }, 77).unwrap();
-        let command = run.replay_command();
-        let options = parse_line(command.strip_prefix("det-topo-evo ").unwrap()).unwrap().unwrap();
-        assert_eq!(options.params, run.params);
-        assert_eq!((options.replay, options.expect), (Some(77), Some(run.hash)));
-        assert!(replay(options.params, 77, Some(run.hash)).is_ok());
-        assert!(replay(options.params, 77, Some(run.hash ^ 1)).is_err());
+        for rules in [Ruleset::V1Legacy, Ruleset::V2WeightFirst] {
+            let params = Params { seed: u64::MAX, nodes: 5, candidates: 3, rules };
+            let run = Run::replay(params, 77).unwrap();
+            let command = run.replay_command();
+            let options = parse_line(command.strip_prefix("det-topo-evo ").unwrap()).unwrap().unwrap();
+            assert_eq!(options.params, run.params);
+            assert_eq!((options.replay, options.expect), (Some(77), Some(run.hash)));
+            assert!(replay(options.params, 77, Some(run.hash)).is_ok());
+            assert!(replay(options.params, 77, Some(run.hash ^ 1)).is_err());
+        }
     }
 
     #[test]
     fn bad_options_are_refused() {
         for line in [
             "--nodes 1", "--nodes 65", "--nodes x", "--nodes", "--candidates 0", "--speed 0",
-            "--speed 1001", "--seed -1", "--expect 0x1", "--wat", "12",
+            "--speed 1001", "--seed -1", "--expect 0x1", "--rules 0", "--rules 3", "--wat", "12",
         ] {
             assert!(parse_line(line).is_err(), "{line}");
         }

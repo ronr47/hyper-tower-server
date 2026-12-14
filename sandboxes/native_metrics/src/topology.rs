@@ -58,11 +58,11 @@ impl TopologyView {
                 concat!(
                     r#","age_ms":{},"state":"{}","generation":{},"score":{},"max_score":{},"#,
                     r#""nodes":{},"edges":{},"max_edges":{},"graph_hash":"{:#018x}","#,
-                    r#""run_id":"{:#018x}","seed":"{:#x}","candidates":{}"#
+                    r#""run_id":"{:#018x}","seed":"{:#x}","candidates":{},"rules":{}"#
                 ),
                 age, s.state.name(), s.generation, s.score, s.ceiling,
                 s.nodes, s.edges, s.max_edges, s.graph_hash,
-                s.run_id, s.seed, s.candidates
+                s.run_id, s.seed, s.candidates, s.rules
             )?;
         }
         out.write_char('}')
@@ -185,7 +185,7 @@ pub mod tests {
     pub fn sample(generation: u64) -> Snapshot {
         Snapshot {
             run_id: 1, generation, score: 11_030, ceiling: 12_900, graph_hash: 0xf3b2, seed: 2,
-            nodes: 12, edges: 126, max_edges: 132, candidates: 8, state: RunState::Running,
+            nodes: 12, edges: 126, max_edges: 132, candidates: 8, state: RunState::Running, rules: 1,
         }
     }
 
@@ -207,7 +207,7 @@ pub mod tests {
         let s = Snapshot {
             run_id: u64::MAX, generation: u64::MAX, score: i64::MIN, ceiling: i64::MIN,
             graph_hash: u64::MAX, seed: u64::MAX, nodes: u64::MAX, edges: u64::MAX,
-            max_edges: u64::MAX, candidates: u64::MAX, state: RunState::Completed,
+            max_edges: u64::MAX, candidates: u64::MAX, state: RunState::Completed, rules: u64::MAX,
         };
         let view = TopologyView { attached: false, seq: u64::MAX, heartbeat_ms: 0, snapshot: Some(s) };
         let mut out = crate::http::StackBuf::<1024>::new();

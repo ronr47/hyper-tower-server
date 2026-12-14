@@ -12,16 +12,17 @@
 //! | 4    | generation   | 11   | most edges possible                 |
 //! | 5    | score (i64)  | 12   | candidates per generation           |
 //! | 6    | ceiling (i64)| 13   | state                               |
+//! | 14   | ruleset      |      |                                     |
 //!
 //! The lock is odd while the fields change, and grows by 2 per snapshot. There is one slot and no
 //! queue: a reader gets the newest snapshot or none, and can never hold up the emitter.
 
 use std::sync::atomic::{fence, AtomicU64, Ordering};
 
-pub const SHM_NAME: &str = "/det_topo_evo_snapshot_v1";
-/// "DTESNAP1". A different layout needs a different magic and name.
-pub const MAGIC: u64 = u64::from_be_bytes(*b"DTESNAP1");
-pub const WORDS: usize = 14;
+pub const SHM_NAME: &str = "/det_topo_evo_snapshot_v2";
+/// "DTESNAP2". A different layout needs a different magic and name.
+pub const MAGIC: u64 = u64::from_be_bytes(*b"DTESNAP2");
+pub const WORDS: usize = 15;
 pub const BYTES: usize = WORDS * 8;
 
 const LOCK: usize = 1;
@@ -72,6 +73,8 @@ pub struct Snapshot {
     pub max_edges: u64,
     pub candidates: u64,
     pub state: RunState,
+    /// How equal scores are decided. Needed to replay the run.
+    pub rules: u64,
 }
 
 /// Prepares the block for its only writer. Keeps the sequence of an earlier emitter going.
@@ -90,7 +93,7 @@ pub fn write(block: &Block, s: &Snapshot, now_ms: u64) {
     fence(Ordering::Release);
     let fields = [
         s.run_id, s.generation, s.score as u64, s.ceiling as u64, s.graph_hash, s.seed,
-        s.nodes, s.edges, s.max_edges, s.candidates, s.state as u64,
+        s.nodes, s.edges, s.max_edges, s.candidates, s.state as u64, s.rules,
     ];
     for (word, value) in block[FIELDS..].iter().zip(fields) {
         word.store(value, Ordering::Relaxed);
@@ -136,6 +139,7 @@ pub fn read(block: &Block) -> Option<(u64, Snapshot)> {
         max_edges: words[8],
         candidates: words[9],
         state: RunState::from_word(words[10])?,
+        rules: words[11],
     };
     Some((lock / 2, snapshot))
 }
@@ -154,17 +158,18 @@ mod tests {
             run_id: n ^ 1, generation: n, score: -(n as i64), ceiling: n as i64 + 2,
             graph_hash: !n, seed: n ^ 3, nodes: n + 4, edges: n + 5, max_edges: n + 6,
             candidates: n + 7, state: if n % 2 == 0 { RunState::Running } else { RunState::Paused },
+            rules: n + 8,
         }
     }
 
     #[test]
     fn layout_is_fixed() {
-        assert_eq!((BYTES, std::mem::size_of::<Block>(), std::mem::align_of::<Block>()), (112, 112, 8));
+        assert_eq!((BYTES, std::mem::size_of::<Block>(), std::mem::align_of::<Block>()), (120, 120, 8));
         let b = block();
         initialise(&b);
         write(&b, &sample(40), 99);
         let words: Vec<u64> = b.iter().map(|w| w.load(Ordering::Relaxed)).collect();
-        assert_eq!(words, [MAGIC, 2, 99, 41, 40, (-40i64) as u64, 42, !40, 43, 44, 45, 46, 47, 1]);
+        assert_eq!(words, [MAGIC, 2, 99, 41, 40, (-40i64) as u64, 42, !40, 43, 44, 45, 46, 47, 1, 48]);
     }
 
     #[test]

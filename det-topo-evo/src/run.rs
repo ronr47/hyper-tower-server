@@ -9,8 +9,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use det_topo_evo::{
-    evolve_generation, prefers_candidate, score_ceiling, score_topology, TieBreakMode,
-    TopologyError, TopologyGenome,
+    evolve_generation, score_ceiling, score_topology, Ruleset, TopologyError, TopologyGenome,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,6 +17,7 @@ pub struct Params {
     pub seed: u64,
     pub nodes: usize,
     pub candidates: usize,
+    pub rules: Ruleset,
 }
 
 /// The single edge that an accepted generation added, reweighted or removed.
@@ -111,7 +111,6 @@ pub struct Run {
     pub nodes_reached: usize,
     pub history: History,
     pub changes: ChangeLog,
-    pub tie_break: TieBreakMode,
 }
 
 impl Run {
@@ -131,7 +130,6 @@ impl Run {
             history,
             changes: ChangeLog::default(),
             genome,
-            tie_break: TieBreakMode::ScoreOnly,
         })
     }
 
@@ -149,49 +147,10 @@ impl Run {
         self.score >= self.ceiling
     }
 
-    pub fn replay_with_mode(
-        params: Params,
-        generation: u64,
-        tie_break: TieBreakMode,
-    ) -> Result<Self, TopologyError> {
-        let mut run = Self::new(params)?;
-        run.tie_break = tie_break;
-        while run.generation < generation && !run.is_finished() {
-            run.step_with_mode(tie_break)?;
-        }
-        Ok(run)
-    }
-
     pub fn step(&mut self) -> Result<(), TopologyError> {
-        self.step_with_mode(self.tie_break)
-    }
-
-    pub fn step_with_mode(&mut self, mode: TieBreakMode) -> Result<(), TopologyError> {
-        let Params { seed, candidates, .. } = self.params;
-        let mut winner = evolve_generation(&self.genome, seed, candidates, self.generation)?;
-        if matches!(mode, TieBreakMode::TotalWeightFirst) {
-            let base_score = score_topology(&self.genome);
-            let mut best_score = base_score;
-            let mut leader = self.genome.clone();
-            if let Some(ref w) = winner {
-                let ws = score_topology(w);
-                if prefers_candidate(w, ws, &leader, best_score, mode) {
-                    leader = w.clone();
-                    best_score = ws;
-                }
-            }
-            for probe in 1..=4u64 {
-                let probe_seed = seed.wrapping_add(probe.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-                if let Some(cand) = evolve_generation(&self.genome, probe_seed, candidates, self.generation)? {
-                    let cs = score_topology(&cand);
-                    if prefers_candidate(&cand, cs, &leader, best_score, mode) {
-                        leader = cand;
-                        best_score = cs;
-                    }
-                }
-            }
-            winner = (leader != self.genome).then_some(leader);
-        }
+        let Params { seed, candidates, rules, .. } = self.params;
+        let mode = rules.tie_break_mode();
+        let winner = evolve_generation(&self.genome, seed, candidates, self.generation, mode)?;
         self.generation += 1;
         if let Some(winner) = winner {
             self.accept(winner);
@@ -237,9 +196,14 @@ impl Run {
 
     /// The receipt: this command recomputes the state and fails if the hash differs.
     pub fn replay_command(&self) -> String {
-        let Params { seed, nodes, candidates } = self.params;
+        let Params { seed, nodes, candidates, rules } = self.params;
+        // Commands from before there were rulesets have no --rules and mean ruleset 1.
+        let rules = match rules {
+            Ruleset::V1Legacy => String::new(),
+            newer => format!(" --rules {}", newer.number()),
+        };
         format!(
-            "det-topo-evo --seed {seed:#x} --nodes {nodes} --candidates {candidates} --replay {} --expect {:#018x}",
+            "det-topo-evo --seed {seed:#x} --nodes {nodes} --candidates {candidates}{rules} --replay {} --expect {:#018x}",
             self.generation, self.hash
         )
     }
@@ -435,7 +399,7 @@ pub mod tests {
     use super::*;
     use det_topo_evo::evolve_topology;
 
-    pub const PARAMS: Params = Params { seed: 0x5EED_2026, nodes: 12, candidates: 8 };
+    pub const PARAMS: Params = Params { seed: 0x5EED_2026, nodes: 12, candidates: 8, rules: Ruleset::V1Legacy };
 
     fn eventually(what: &str, check: impl Fn() -> bool) {
         for _ in 0..500 {
@@ -495,10 +459,20 @@ pub mod tests {
 
     #[test]
     fn a_run_stops_at_the_ceiling() {
-        let run = Run::replay(Params { seed: 1, nodes: 2, candidates: 4 }, 3000).unwrap();
+        let run = Run::replay(Params { seed: 1, nodes: 2, candidates: 4, ..PARAMS }, 3000).unwrap();
         assert!(run.is_finished());
         assert!(run.generation < 3000);
         assert_eq!(run.percent_of_ceiling(), 100.0);
+    }
+
+    #[test]
+    fn ruleset_2_finishes_the_run_that_ruleset_1_cannot() {
+        let replay = |rules| Run::replay(Params { rules, ..PARAMS }, 10_000).unwrap();
+        let (one, two) = (replay(Ruleset::V1Legacy), replay(Ruleset::V2WeightFirst));
+        assert_eq!((one.is_finished(), one.score), (false, one.ceiling - 1));
+        assert_eq!((two.is_finished(), two.generation), (true, 1242));
+        assert!(!one.replay_command().contains("--rules"));
+        assert!(two.replay_command().contains(" --rules 2 --replay 1242 "));
     }
 
     #[test]

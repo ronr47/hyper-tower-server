@@ -164,14 +164,14 @@ fn state_json(view: &View) -> String {
     format!(
         concat!(
             r#"{{"phase":"{}","speed":{},"measured_speed":{},"#,
-            r#""seed":"{:#x}","nodes":{},"candidates":{},"#,
+            r#""seed":"{:#x}","nodes":{},"candidates":{},"rules":{},"#,
             r#""generation":{},"accepted":{},"since_last_change":{},"#,
             r#""score":{},"ceiling":{},"percent":{:.1},"#,
             r#""edge_limit":{},"nodes_reached":{},"hash":"{:#018x}","replay":"{}","#,
             r#""history":{{"stride":{},"points":[{}]}},"changes":[{}],"edges":[{}]}}"#
         ),
         view.phase(), view.speed, measured,
-        run.params.seed, run.params.nodes, run.params.candidates,
+        run.params.seed, run.params.nodes, run.params.candidates, run.params.rules.number(),
         run.generation, run.accepted, run.since_last_change(),
         run.score, run.ceiling, run.percent_of_ceiling(),
         run.edge_limit(), run.nodes_reached, run.hash, run.replay_command(),

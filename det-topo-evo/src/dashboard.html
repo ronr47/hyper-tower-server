@@ -260,7 +260,7 @@ function explain(generation, change, scoreBefore) {
     : after === null ? `Edge ${from} → ${to} was removed.`
     : `Edge ${from} → ${to} went from ${number(before)} to ${number(after)}.`;
   const gain = score - scoreBefore;
-  return `${what} ${gain ? `Score ${gain > 0 ? "+" : "−"}${number(Math.abs(gain))}.` : "The score tied, so the larger hash won."}`;
+  return `${what} ${gain ? `Score ${gain > 0 ? "+" : "−"}${number(Math.abs(gain))}.` : `The score tied, so the ${live.rules === 2 && after !== before ? "heavier graph" : "larger hash"} won.`}`;
 }
 
 function status() {
@@ -287,6 +287,7 @@ function paint() {
     ["Generation", number(generation)],
     ["Edges", `${number(graph.weights.size)} / ${number(live.edge_limit)}`],
     ["To maximum", number(live.ceiling - score)],
+    ["Ruleset", live.rules],
   ].map(([name, value]) => {
     const div = document.createElement("div");
     div.append(Object.assign(document.createElement("dt"), { textContent: name }),
@@ -300,7 +301,7 @@ function paint() {
   // Leave the command alone while someone is selecting it.
   const selection = getSelection();
   if (selection.isCollapsed || !selection.containsNode($("replay"), true)) {
-    $("replay").textContent = `det-topo-evo --seed ${live.seed} --nodes ${live.nodes} --candidates ${live.candidates} --replay ${generation}${hash}`;
+    $("replay").textContent = `det-topo-evo --seed ${live.seed} --nodes ${live.nodes} --candidates ${live.candidates}${live.rules === 1 ? "" : ` --rules ${live.rules}`} --replay ${generation}${hash}`;
   }
   $("where").textContent = `Change ${number(count)} of ${number(log.length)}`;
   $("live").setAttribute("aria-pressed", pinned === null);
@@ -414,7 +415,7 @@ async function get(path) {
 
 async function update() {
   const state = await get("/api/state");
-  const same = live && ["seed", "nodes", "candidates"].every(k => live[k] === state[k]);
+  const same = live && ["seed", "nodes", "candidates", "rules"].every(k => live[k] === state[k]);
   let changes = same && log.length <= state.accepted ? log.slice() : [];
   const kept = changes.length;
   while (changes.length < state.accepted) {
