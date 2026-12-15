@@ -18,6 +18,8 @@ struct Entry {
     job: Option<Job>,
     /// The first row on screen, or `None` to follow the newest output.
     top: Option<usize>,
+    /// Tables are cut at the edge and read from the top. Logs are wrapped and followed.
+    table: bool,
 }
 
 impl Entry {
@@ -29,7 +31,13 @@ impl Entry {
             args: args.iter().map(|a| a.to_string()).collect(),
             job: None,
             top: None,
+            table: false,
         }
+    }
+
+    fn table(mut self) -> Self {
+        self.table = true;
+        self
     }
 
     fn is_running(&self) -> bool {
@@ -38,7 +46,7 @@ impl Entry {
 
     fn start(&mut self, dir: &Path) {
         if !self.is_running() {
-            self.top = None;
+            self.top = self.table.then_some(0);
             self.job = Some(Job::start(&self.program, &self.args, dir));
         }
     }
@@ -46,14 +54,14 @@ impl Entry {
 
 fn tools(ht: &str) -> Vec<Entry> {
     vec![
-        Entry::new("Health check", "Checks that every tool, key and folder is in place.", "ht-ops", &["preflight"]),
-        Entry::new("Network check", "Lists outgoing connections and flags unknown programs.", "ht-sentry", &["--once"]),
+        Entry::new("Health check", "Checks that every tool, key and folder is in place.", "ht-ops", &["preflight"]).table(),
+        Entry::new("Network check", "Lists outgoing connections and flags unknown programs.", "ht-sentry", &["--once"]).table(),
         Entry::new("Build", "Builds what changed since the last time.", ht, &["build"]),
         Entry::new("Tests", "Runs the tests of det-topo-evo.", ht, &["test"]),
-        Entry::new("App size", "Shows what takes up room in the built program.", ht, &["forge"]),
-        Entry::new("Solver", "Solves a random 1,024-spin puzzle.", "ht-qoracle", &[]),
-        Entry::new("Git changes", "Shows files that are not committed yet.", "git", &["status", "--short", "--branch"]),
-        Entry::new("Git history", "Shows the last 30 commits.", "git", &["log", "--oneline", "--decorate", "-30"]),
+        Entry::new("App size", "Shows what takes up room in the built program.", ht, &["forge"]).table(),
+        Entry::new("Solver", "Solves a random 1,024-spin puzzle.", "ht-qoracle", &[]).table(),
+        Entry::new("Git changes", "Shows files that are not committed yet.", "git", &["status", "--short", "--branch"]).table(),
+        Entry::new("Git history", "Shows the last 30 commits.", "git", &["log", "--oneline", "--decorate", "-30"]).table(),
     ]
 }
 
@@ -128,6 +136,10 @@ impl App {
                 }
             }
             Event::Char(':') => self.mode = Mode::Typing(String::new()),
+            Event::Char('w') => {
+                let entry = &mut self.entries[self.selected];
+                entry.table = !entry.table;
+            }
             Event::PageUp => self.scroll(-page),
             Event::PageDown => self.scroll(page),
             Event::Home => self.scroll(isize::MIN / 2),
@@ -430,6 +442,10 @@ impl App {
             let chars: Vec<char> = line.chars().collect();
             if chars.is_empty() {
                 rows.push(Line::default());
+            } else if entry.table && chars.len() > width {
+                let part: String = chars[..width.saturating_sub(1)].iter().collect();
+                rows.push(Line::new(ink, part).add(Ink::Quiet, "…"));
+                continue;
             }
             rows.extend(chars.chunks(width.max(1)).map(|part| Line::new(ink, part.iter().collect::<String>())));
         }
@@ -454,11 +470,18 @@ impl App {
         let last = rows.len().saturating_sub(layout.output_rows);
         let top = entry.top.unwrap_or(last).min(last);
 
-        let mut title = Line::new(Ink::Strong, entry.name.clone()).add(ink, format!("  {state}"));
+        let mut status = Line::new(ink, format!("  {state}"));
         if last > 0 {
             let end = (top + layout.output_rows).min(rows.len());
-            title = title.add(Ink::Quiet, format!("  lines {}-{end} of {}", top + 1, rows.len()));
+            status = status.add(Ink::Quiet, format!("  lines {}-{end} of {}", top + 1, rows.len()));
         }
+        // A long command gives way to how it is going.
+        let room = layout.output_width.saturating_sub(status.width());
+        let mut name = entry.name.clone();
+        if name.chars().count() > room {
+            name = name.chars().take(room.saturating_sub(1)).chain(['…']).collect();
+        }
+        let title = Line::new(Ink::Strong, name).join(status);
         let mut lines = vec![title, Line::default()];
         lines.extend(rows.into_iter().skip(top).take(layout.output_rows));
         lines
@@ -477,7 +500,7 @@ impl App {
             Mode::Browse => {
                 let mut line = Line::default();
                 for (key, what) in
-                    [("↑↓", "choose"), ("Enter", "run"), ("x", "stop"), (":", "any command"), ("q", "quit"), ("PgUp/PgDn", "scroll")]
+                    [("↑↓", "choose"), ("Enter", "run"), ("x", "stop"), (":", "any command"), ("q", "quit"), ("PgUp/PgDn", "scroll"), ("w", "wrap")]
                 {
                     line = line.add(Ink::Strong, format!(" {key}")).add(Ink::Quiet, format!(" {what}  "));
                 }
@@ -571,13 +594,15 @@ mod tests {
     use super::*;
 
     fn app(size: (usize, usize)) -> App {
+        let mut meters = Meters::default();
+        meters.sample();
         App {
             host: "tower".into(),
             dir: "/".into(),
             entries: tools("ht"),
             selected: 0,
             mode: Mode::Browse,
-            meters: Meters { cores: vec![0.5; 8], ram_total_gb: 31.0, ram_used_gb: 17.0, battery: Some(100), ..Meters::default() },
+            meters,
             size,
             done: false,
         }
@@ -659,6 +684,24 @@ mod tests {
         let count = app.entries.len();
         type_command(&mut app, "echo hi; exit 3");
         assert_eq!(app.entries.len(), count, "the same command keeps its place");
+    }
+
+    #[test]
+    fn tables_start_at_the_top_and_are_cut() {
+        let mut app = app((100, 12));
+        let wide = format!("seq 50; printf 'x%.0s' $(seq 200); echo; echo {}", "y".repeat(90));
+        app.entries[0] = Entry::new("t", "", "sh", &["-c", &wide]).table();
+        app.handle(Event::Enter);
+        finish(&mut app, 52);
+        let width = app.layout().output_width;
+        assert!(app.pane(&app.layout())[0].paint(false).contains("lines 1-5 of 52"));
+        assert!(app.output(width).iter().all(|l| l.width() <= width));
+        app.handle(Event::Char('w'));
+        assert_eq!(app.output(width).len(), 50 + 200usize.div_ceil(width) + 90usize.div_ceil(width));
+
+        type_command(&mut app, &wide);
+        let title = app.pane(&app.layout())[0].paint(false);
+        assert!(title.contains("running for"), "{title}");
     }
 
     #[test]
