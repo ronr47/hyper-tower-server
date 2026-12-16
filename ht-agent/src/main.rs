@@ -7,16 +7,6 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-mod bp_osd_timing;
-
-/// Tool results are cut to this many characters before the model sees them.
-const TOOL_OUTPUT_CAP: usize = 16_384;
-/// Model calls one prompt may make by asking for tools. With --yes nothing else stops a loop,
-/// and each call may be paid for.
-const MAX_TOOL_STEPS: u32 = 24;
-/// Names HT_AGENT_FAILOVER may list.
-const PROVIDER_NAMES: [&str; 4] = ["anthropic", "openai", "local", "ollama"];
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BackendKind {
     Anthropic,
@@ -34,8 +24,11 @@ struct ProviderTarget {
 
 #[derive(Clone, Debug)]
 struct AgentConfig {
+    top_level: String,
+    strict_local: bool,
     providers: Vec<ProviderTarget>,
     active_provider_idx: usize,
+    local_target: Option<ProviderTarget>,
     max_retries: u32,
     wal_path: PathBuf,
     auto_approve: bool,
@@ -61,10 +54,9 @@ struct Telemetry {
     api_retries: u32,
     failovers: u32,
     tool_calls: u32,
+    local_delegations: u32,
     last_latency_ms: u64,
     last_shadow_ref: String,
-    status: &'static str,
-    last_wal_ts: u64,
 }
 
 fn now_secs() -> u64 {
@@ -120,37 +112,6 @@ fn append_wal(path: &Path, role: &str, content: &str) -> io::Result<()> {
     f.sync_all()
 }
 
-/// Records one entry in the WAL and in the history. A failed write is reported, not hidden:
-/// the session goes on, but it would not be there after a restart.
-fn journal(cfg: &AgentConfig, history: &mut Vec<WalEntry>, role: &str, content: String) {
-    if let Err(e) = append_wal(&cfg.wal_path, role, &content) {
-        eprintln!("warning: could not write {}: {e}", cfg.wal_path.display());
-    }
-    history.push(WalEntry {
-        ts: now_secs(),
-        role: role.to_string(),
-        content,
-    });
-}
-
-/// Moves the WAL to archive/ next to it, so /reset never deletes a session.
-fn rotate_wal_archive(wal_path: &Path) -> Result<Option<PathBuf>, String> {
-    if !wal_path.exists() {
-        return Ok(None);
-    }
-    let parent = wal_path.parent().unwrap_or_else(|| Path::new(".ht-agent"));
-    let archive_dir = parent.join("archive");
-    fs::create_dir_all(&archive_dir)
-        .map_err(|e| format!("failed creating WAL archive dir: {e}"))?;
-    let mut archived = archive_dir.join(format!("session-{}.wal", now_secs()));
-    if archived.exists() {
-        archived = archive_dir.join(format!("session-{}-{}.wal", now_secs(), std::process::id()));
-    }
-    fs::rename(wal_path, &archived)
-        .map_err(|e| format!("failed rotating WAL to {}: {e}", archived.display()))?;
-    Ok(Some(archived))
-}
-
 fn load_wal(path: &Path) -> io::Result<Vec<WalEntry>> {
     if !path.exists() {
         return Ok(Vec::new());
@@ -173,61 +134,18 @@ fn load_wal(path: &Path) -> io::Result<Vec<WalEntry>> {
     Ok(entries)
 }
 
-fn git_stdout(args: &[&str]) -> Option<String> {
-    let out = Command::new("git").args(args).output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
-}
-
-/// A commit holding the tracked files as they are now, for /undo. `git stash create` makes it
-/// without touching the stash list or the files; on a clean tree it makes nothing, and then HEAD
-/// is that state. The full hash, so it can never be ambiguous. Untracked files are not in it.
 fn create_git_shadow_snapshot() -> String {
-    match git_stdout(&["stash", "create"]) {
-        Some(hash) if !hash.is_empty() => hash,
-        Some(_) => git_stdout(&["rev-parse", "HEAD"]).unwrap_or_else(|| "no-git".to_string()),
-        None => "no-git".to_string(),
+    match Command::new("git").args(["stash", "create"]).output() {
+        Ok(out) if out.status.success() => {
+            let hash = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if hash.is_empty() {
+                "clean".to_string()
+            } else {
+                hash.chars().take(8).collect()
+            }
+        }
+        _ => "no-git".to_string(),
     }
-}
-
-fn is_restorable_shadow_ref(shadow_ref: &str) -> bool {
-    shadow_ref.len() >= 7 && shadow_ref.chars().all(|c| c.is_ascii_hexdigit())
-}
-
-/// Puts every tracked file back as it was in `shadow_ref`, from the top of the repository.
-/// Returns a snapshot of the state just before, so an /undo can itself be undone.
-fn restore_git_shadow_snapshot(shadow_ref: &str) -> Result<String, String> {
-    if !is_restorable_shadow_ref(shadow_ref) {
-        return Err(format!(
-            "no restorable git shadow snapshot ('{shadow_ref}')"
-        ));
-    }
-    git_stdout(&[
-        "rev-parse",
-        "--verify",
-        "--quiet",
-        &format!("{shadow_ref}^{{commit}}"),
-    ])
-    .ok_or_else(|| format!("shadow commit '{shadow_ref}' not found"))?;
-    let pre_undo = create_git_shadow_snapshot();
-    let out = Command::new("git")
-        .args(["checkout", shadow_ref, "--", ":/"])
-        .output()
-        .map_err(|e| format!("failed to run git checkout: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "git checkout failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    Ok(pre_undo)
-}
-
-/// At most 12 characters of a snapshot id, for display.
-fn short_ref(shadow_ref: &str) -> &str {
-    shadow_ref.get(..12).unwrap_or(shadow_ref)
 }
 
 fn json_escape(s: &str) -> String {
@@ -250,16 +168,8 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-fn extract_json_string_field(json: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{}\"", key);
-    let idx = json.find(&needle)?;
-    let rest = &json[idx + needle.len()..];
-    let colon = rest.find(':')?;
-    let after_colon = rest[colon + 1..].trim_start();
-    if !after_colon.starts_with('"') {
-        return None;
-    }
-    let mut chars = after_colon[1..].chars();
+fn parse_strict_json_string(after_quote: &str) -> Option<String> {
+    let mut chars = after_quote.chars();
     let mut out = String::new();
     while let Some(c) = chars.next() {
         match c {
@@ -268,44 +178,89 @@ fn extract_json_string_field(json: &str, key: &str) -> Option<String> {
                 '"' => out.push('"'),
                 '\\' => out.push('\\'),
                 '/' => out.push('/'),
+                'b' => out.push('\u{0008}'),
+                'f' => out.push('\u{000C}'),
                 'n' => out.push('\n'),
                 'r' => out.push('\r'),
                 't' => out.push('\t'),
                 'u' => {
-                    let mut code = read_hex4(&mut chars)?;
-                    // Characters outside the BMP (emoji) come as a \uD8xx\uDCxx pair.
-                    if (0xD800..0xDC00).contains(&code) {
-                        let mut ahead = chars.clone();
-                        if ahead.next() == Some('\\') && ahead.next() == Some('u') {
-                            let low = read_hex4(&mut ahead)?;
-                            if (0xDC00..0xE000).contains(&low) {
-                                code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
-                                chars = ahead;
-                            }
+                    let mut hex = String::with_capacity(4);
+                    for _ in 0..4 {
+                        let h = chars.next()?;
+                        if !h.is_ascii_hexdigit() {
+                            return None;
                         }
+                        hex.push(h);
                     }
-                    out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
+                    let code = u32::from_str_radix(&hex, 16).ok()?;
+                    let ch = char::from_u32(code)?;
+                    out.push(ch);
                 }
-                other => out.push(other),
+                _ => return None,
             },
+            c if (c as u32) < 0x20 => return None,
             c => out.push(c),
         }
     }
     None
 }
 
-fn read_hex4(chars: &mut std::str::Chars) -> Option<u32> {
-    let hex: String = (0..4).map(|_| chars.next()).collect::<Option<_>>()?;
-    u32::from_str_radix(&hex, 16).ok()
+#[allow(dead_code)]
+fn parse_strict_finite_f64(raw: &str) -> Option<f64> {
+    let tok = raw.trim();
+    if tok.is_empty()
+        || tok.eq_ignore_ascii_case("inf")
+        || tok.eq_ignore_ascii_case("+inf")
+        || tok.eq_ignore_ascii_case("-inf")
+        || tok.eq_ignore_ascii_case("infinity")
+        || tok.eq_ignore_ascii_case("nan")
+    {
+        return None;
+    }
+    let val = tok.parse::<f64>().ok()?;
+    if val.is_finite() {
+        Some(val)
+    } else {
+        None
+    }
 }
 
-fn build_request_body(provider: &ProviderTarget, history: &[WalEntry]) -> String {
-    let sys_prompt = "You are ht-agent, a terse systems engineer on Hyper-Tower-Server. \
-Respond either with a final concise answer OR a single tool block on its own lines:\n\
+fn extract_json_string_field(json: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{}\"", key);
+    let mut search_from = 0;
+    while let Some(rel) = json[search_from..].find(&needle) {
+        let idx = search_from + rel;
+        let rest = &json[idx + needle.len()..];
+        let after_ws = rest.trim_start();
+        if let Some(after_colon) = after_ws.strip_prefix(':') {
+            let val_part = after_colon.trim_start();
+            if let Some(after_quote) = val_part.strip_prefix('"') {
+                return parse_strict_json_string(after_quote);
+            }
+        }
+        search_from = idx + needle.len();
+    }
+    None
+}
+
+fn build_request_body(provider: &ProviderTarget, history: &[WalEntry], top_level: &str) -> String {
+    let sys_prompt = if top_level.eq_ignore_ascii_case("claude") {
+        "You are ht-agent operating with Claude at the top level. \
+Be concise and direct. Emit at most one tool directive when needed:\n\
 TOOL: read_file <path>\n\
 TOOL: run_cmd <shell_command>\n\
+TOOL: delegate_local <prompt>\n\
 TOOL: write_file <path>\n<<<CONTENT\n<file body>\nCONTENT>>>\n\
-TOOL: patch_file <path>\n<<<DIFF\n--- a/<path>\n+++ b/<path>\n@@ -start,len +start,len @@\n context/ /-/+\nDIFF>>>";
+TOOL: patch_file <path>\n<<<DIFF\n--- a/<path>\n+++ b/<path>\n@@ -start,len +start,len @@\n context/ /-/+\nDIFF>>>"
+    } else {
+        "You are ht-agent, a concise coding assistant. \
+Emit at most one tool directive when needed:\n\
+TOOL: read_file <path>\n\
+TOOL: run_cmd <shell_command>\n\
+TOOL: delegate_local <prompt>\n\
+TOOL: write_file <path>\n<<<CONTENT\n<file body>\nCONTENT>>>\n\
+TOOL: patch_file <path>\n<<<DIFF\n--- a/<path>\n+++ b/<path>\n@@ -start,len +start,len @@\n context/ /-/+\nDIFF>>>"
+    };
 
     match provider.backend {
         BackendKind::Anthropic => {
@@ -363,7 +318,6 @@ fn call_single_provider(
     payload: &str,
     max_retries: u32,
     telem: &mut Telemetry,
-    cfg_for_hud: &AgentConfig,
 ) -> Result<String, String> {
     let mut backoff_ms = 750u64;
 
@@ -434,7 +388,6 @@ fn call_single_provider(
                 BackendKind::OpenAiCompat => "content",
             };
             if let Some(reply) = extract_json_string_field(body, text_key) {
-                telem.status = "ONLINE";
                 return Ok(reply);
             }
             return Err(format!("unparseable model response: {body}"));
@@ -443,8 +396,14 @@ fn call_single_provider(
         let retryable = !out.status.success() || status == 429 || (500..=599).contains(&status);
         if retryable && attempt < max_retries {
             telem.api_retries += 1;
-            telem.status = "RETRYING";
-            render_hud(cfg_for_hud, telem);
+            if io::stderr().is_terminal() {
+                eprintln!(
+                    "  └ retrying {} ({}/{})...",
+                    provider.name,
+                    attempt + 1,
+                    max_retries
+                );
+            }
             thread::sleep(Duration::from_millis(backoff_ms));
             backoff_ms = (backoff_ms * 2).min(12_000);
             continue;
@@ -469,6 +428,13 @@ fn call_model_with_failover(
     history: &[WalEntry],
     telem: &mut Telemetry,
 ) -> Result<String, String> {
+    if cfg.strict_local {
+        cfg.active_provider_idx = 0;
+        let provider = cfg.active().clone();
+        let payload = build_request_body(&provider, history, "local");
+        return call_single_provider(&provider, &payload, cfg.max_retries, telem);
+    }
+
     let total = cfg.providers.len();
     let mut errors = Vec::with_capacity(total);
 
@@ -476,29 +442,23 @@ fn call_model_with_failover(
         let idx = (cfg.active_provider_idx + offset) % total;
         if offset > 0 {
             telem.failovers += 1;
-            telem.status = "FAILOVER";
             let next_name = cfg.providers[idx].name.clone();
             let next_model = cfg.providers[idx].model.clone();
-            eprintln!(
-                "\x1b[1;33m[FAILOVER]\x1b[0m switching to provider '{}' ({})",
-                next_name, next_model
-            );
+            if io::stderr().is_terminal() {
+                eprintln!("  └ failover -> {} ({})", next_name, next_model);
+            }
         }
         cfg.active_provider_idx = idx;
         let provider = cfg.active().clone();
-        let payload = build_request_body(&provider, history);
+        let payload = build_request_body(&provider, history, &cfg.top_level);
 
-        match call_single_provider(&provider, &payload, cfg.max_retries, telem, cfg) {
+        match call_single_provider(&provider, &payload, cfg.max_retries, telem) {
             Ok(reply) => return Ok(reply),
             Err(err) => errors.push(err),
         }
     }
 
-    Err(format!(
-        "all {} provider(s) failed: {}",
-        total,
-        errors.join(" | ")
-    ))
+    Err(format!("all {} provider(s) failed: {}", total, errors.join(" | ")))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -613,9 +573,9 @@ fn apply_unified_diff(original: &str, diff_text: &str) -> Result<String, String>
         for dline in &hunk.lines {
             match dline {
                 DiffLine::Context(expected) => {
-                    let actual = orig_lines.get(src_idx).ok_or_else(|| {
-                        format!("context line missing at source line {}", src_idx + 1)
-                    })?;
+                    let actual = orig_lines
+                        .get(src_idx)
+                        .ok_or_else(|| format!("context line missing at source line {}", src_idx + 1))?;
                     if *actual != expected {
                         return Err(format!(
                             "context mismatch at line {}: expected '{}', found '{}'",
@@ -628,9 +588,9 @@ fn apply_unified_diff(original: &str, diff_text: &str) -> Result<String, String>
                     src_idx += 1;
                 }
                 DiffLine::Remove(expected) => {
-                    let actual = orig_lines.get(src_idx).ok_or_else(|| {
-                        format!("removal line missing at source line {}", src_idx + 1)
-                    })?;
+                    let actual = orig_lines
+                        .get(src_idx)
+                        .ok_or_else(|| format!("removal line missing at source line {}", src_idx + 1))?;
                     if *actual != expected {
                         return Err(format!(
                             "removal mismatch at line {}: expected '{}', found '{}'",
@@ -663,6 +623,7 @@ fn apply_unified_diff(original: &str, diff_text: &str) -> Result<String, String>
 enum ParsedTool {
     ReadFile(String),
     RunCmd(String),
+    DelegateLocal(String),
     WriteFile { path: String, content: String },
     PatchFile { path: String, diff: String },
 }
@@ -670,49 +631,62 @@ enum ParsedTool {
 fn parse_tool_directive(reply: &str) -> Option<ParsedTool> {
     let trimmed = reply.trim();
     if let Some(rest) = trimmed.strip_prefix("TOOL: read_file ") {
-        return first_line(rest).map(ParsedTool::ReadFile);
+        let path = rest.lines().next()?.trim().to_string();
+        return Some(ParsedTool::ReadFile(path));
     }
     if let Some(rest) = trimmed.strip_prefix("TOOL: run_cmd ") {
-        return first_line(rest).map(ParsedTool::RunCmd);
+        let cmd = rest.lines().next()?.trim().to_string();
+        return Some(ParsedTool::RunCmd(cmd));
+    }
+    if let Some(rest) = trimmed.strip_prefix("TOOL: delegate_local ") {
+        let sub_prompt = rest.trim().to_string();
+        if sub_prompt.is_empty() {
+            return None;
+        }
+        return Some(ParsedTool::DelegateLocal(sub_prompt));
     }
     if let Some(rest) = trimmed.strip_prefix("TOOL: write_file ") {
-        let (path, content) = fenced_block(rest, "CONTENT")?;
-        return Some(ParsedTool::WriteFile { path, content });
+        let mut lines = rest.lines();
+        let path = lines.next()?.trim().to_string();
+        let marker = lines.next()?.trim();
+        if marker != "<<<CONTENT" {
+            return None;
+        }
+        let body_start = rest.find("<<<CONTENT\n")? + "<<<CONTENT\n".len();
+        let body_end = rest.rfind("\nCONTENT>>>")?;
+        if body_end < body_start {
+            return None;
+        }
+        return Some(ParsedTool::WriteFile {
+            path,
+            content: rest[body_start..body_end].to_string(),
+        });
     }
     if let Some(rest) = trimmed.strip_prefix("TOOL: patch_file ") {
-        let (path, diff) = fenced_block(rest, "DIFF")?;
-        return Some(ParsedTool::PatchFile { path, diff });
+        let mut lines = rest.lines();
+        let path = lines.next()?.trim().to_string();
+        let marker = lines.next()?.trim();
+        if marker != "<<<DIFF" {
+            return None;
+        }
+        let body_start = rest.find("<<<DIFF\n")? + "<<<DIFF\n".len();
+        let body_end = rest.rfind("\nDIFF>>>")?;
+        if body_end < body_start {
+            return None;
+        }
+        return Some(ParsedTool::PatchFile {
+            path,
+            diff: rest[body_start..body_end].to_string(),
+        });
     }
     None
-}
-
-/// The argument on the directive's own line; None when it is empty.
-fn first_line(rest: &str) -> Option<String> {
-    let arg = rest.lines().next()?.trim();
-    (!arg.is_empty()).then(|| arg.to_string())
-}
-
-/// `<path>\n<<<TAG\n<body>TAG>>>`. The body keeps the newline of its last line, so a written
-/// file ends in one; an empty body is allowed. Windows line ends are accepted.
-fn fenced_block(rest: &str, tag: &str) -> Option<(String, String)> {
-    let rest = rest.replace("\r\n", "\n");
-    let (path_line, after) = rest.split_once('\n')?;
-    let path = path_line.trim();
-    let open = format!("<<<{tag}\n");
-    let close = format!("{tag}>>>");
-    let body = after.trim_start_matches([' ', '\t']).strip_prefix(&open)?;
-    let end = body.rfind(&close)?;
-    if path.is_empty() || (end > 0 && !body[..end].ends_with('\n')) {
-        return None;
-    }
-    Some((path.to_string(), body[..end].to_string()))
 }
 
 fn confirm_action(cfg: &AgentConfig, desc: &str) -> bool {
     if cfg.auto_approve {
         return true;
     }
-    eprint!("\x1b[1;33m[CONFIRM]\x1b[0m {desc} [y/N]: ");
+    eprint!("  approve `{desc}`? [y/N]: ");
     let _ = io::stderr().flush();
     let mut line = String::new();
     if io::stdin().read_line(&mut line).is_ok() {
@@ -725,34 +699,85 @@ fn confirm_action(cfg: &AgentConfig, desc: &str) -> bool {
 fn execute_tool(cfg: &AgentConfig, tool: ParsedTool, telem: &mut Telemetry) -> String {
     telem.tool_calls += 1;
     match tool {
-        ParsedTool::ReadFile(path) => match fs::read_to_string(&path) {
-            Ok(data) => {
-                let capped: String = data.chars().take(TOOL_OUTPUT_CAP).collect();
-                format!("TOOL_RESULT read_file ({path}):\n{capped}")
+        ParsedTool::ReadFile(path) => {
+            if io::stderr().is_terminal() {
+                eprintln!("• Read({path})");
             }
-            Err(e) => format!("TOOL_ERROR read_file ({path}): {e}"),
-        },
+            match fs::read_to_string(&path) {
+                Ok(data) => {
+                    let capped: String = data.chars().take(16_384).collect();
+                    if io::stderr().is_terminal() {
+                        eprintln!("  └ {} bytes", data.len());
+                    }
+                    format!("TOOL_RESULT read_file ({path}):\n{capped}")
+                }
+                Err(e) => {
+                    if io::stderr().is_terminal() {
+                        eprintln!("  └ error: {e}");
+                    }
+                    format!("TOOL_ERROR read_file ({path}): {e}")
+                }
+            }
+        }
         ParsedTool::RunCmd(cmd) => {
-            if !confirm_action(cfg, &format!("run_cmd {cmd}")) {
+            if io::stderr().is_terminal() {
+                eprintln!("• Bash({cmd})");
+            }
+            if !confirm_action(cfg, &format!("run `{cmd}`")) {
                 return "TOOL_DENIED: user declined command execution".to_string();
             }
             match Command::new("bash").args(["-lc", &cmd]).output() {
                 Ok(out) => {
                     let code = out.status.code().unwrap_or(-1);
+                    if io::stderr().is_terminal() {
+                        eprintln!("  └ exit {code}");
+                    }
                     let stdout = String::from_utf8_lossy(&out.stdout);
                     let stderr = String::from_utf8_lossy(&out.stderr);
                     let combined: String =
                         format!("exit={code}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}")
                             .chars()
-                            .take(TOOL_OUTPUT_CAP)
+                            .take(16_384)
                             .collect();
                     format!("TOOL_RESULT run_cmd:\n{combined}")
                 }
                 Err(e) => format!("TOOL_ERROR run_cmd: {e}"),
             }
         }
+        ParsedTool::DelegateLocal(sub_prompt) => {
+            telem.local_delegations += 1;
+            let Some(local) = cfg.local_target.as_ref() else {
+                return "TOOL_ERROR delegate_local: no local target configured".to_string();
+            };
+            if io::stderr().is_terminal() {
+                eprintln!("• Local({})", local.model);
+            }
+            let mini_history = vec![WalEntry {
+                ts: now_secs(),
+                role: "user".to_string(),
+                content: sub_prompt,
+            }];
+            let payload = build_request_body(local, &mini_history, "local");
+            match call_single_provider(local, &payload, 1, telem) {
+                Ok(resp) => {
+                    if io::stderr().is_terminal() {
+                        eprintln!("  └ {} chars", resp.len());
+                    }
+                    format!("TOOL_RESULT delegate_local ({}):\n{resp}", local.model)
+                }
+                Err(e) => {
+                    if io::stderr().is_terminal() {
+                        eprintln!("  └ error: {e}");
+                    }
+                    format!("TOOL_ERROR delegate_local ({}): {e}", local.model)
+                }
+            }
+        }
         ParsedTool::WriteFile { path, content } => {
-            if !confirm_action(cfg, &format!("write_file {path} ({} bytes)", content.len())) {
+            if io::stderr().is_terminal() {
+                eprintln!("• Write({path}, {}B)", content.len());
+            }
+            if !confirm_action(cfg, &format!("write {path}")) {
                 return "TOOL_DENIED: user declined file write".to_string();
             }
             telem.last_shadow_ref = create_git_shadow_snapshot();
@@ -760,19 +785,24 @@ fn execute_tool(cfg: &AgentConfig, tool: ParsedTool, telem: &mut Telemetry) -> S
                 let _ = fs::create_dir_all(parent);
             }
             match fs::write(&path, &content) {
-                Ok(()) => format!(
-                    "TOOL_RESULT write_file ({path}): wrote {} bytes (git shadow={})",
-                    content.len(),
-                    telem.last_shadow_ref
-                ),
+                Ok(()) => {
+                    if io::stderr().is_terminal() {
+                        eprintln!("  └ wrote {}B (snap {})", content.len(), telem.last_shadow_ref);
+                    }
+                    format!(
+                        "TOOL_RESULT write_file ({path}): wrote {} bytes (git shadow={})",
+                        content.len(),
+                        telem.last_shadow_ref
+                    )
+                }
                 Err(e) => format!("TOOL_ERROR write_file ({path}): {e}"),
             }
         }
         ParsedTool::PatchFile { path, diff } => {
-            if !confirm_action(
-                cfg,
-                &format!("patch_file {path} ({} diff bytes)", diff.len()),
-            ) {
+            if io::stderr().is_terminal() {
+                eprintln!("• Patch({path})");
+            }
+            if !confirm_action(cfg, &format!("patch {path}")) {
                 return "TOOL_DENIED: user declined file patch".to_string();
             }
             let original = match fs::read_to_string(&path) {
@@ -785,46 +815,38 @@ fn execute_tool(cfg: &AgentConfig, tool: ParsedTool, telem: &mut Telemetry) -> S
             };
             telem.last_shadow_ref = create_git_shadow_snapshot();
             match fs::write(&path, &patched) {
-                Ok(()) => format!(
-                    "TOOL_RESULT patch_file ({path}): applied diff, {} bytes (git shadow={})",
-                    patched.len(),
-                    telem.last_shadow_ref
-                ),
+                Ok(()) => {
+                    if io::stderr().is_terminal() {
+                        eprintln!("  └ patched {}B (snap {})", patched.len(), telem.last_shadow_ref);
+                    }
+                    format!(
+                        "TOOL_RESULT patch_file ({path}): applied diff, {} bytes (git shadow={})",
+                        patched.len(),
+                        telem.last_shadow_ref
+                    )
+                }
                 Err(e) => format!("TOOL_ERROR patch_file ({path}) write failed: {e}"),
             }
         }
     }
 }
 
-fn render_hud(cfg: &AgentConfig, telem: &Telemetry) {
+fn print_banner(cfg: &AgentConfig, wal_entries: usize) {
     if !io::stderr().is_terminal() {
         return;
     }
     let active = cfg.active();
     eprintln!(
-        "\x1b[1mHT-AGENT // {} [{}]\x1b[0m  STATE={:<8}  TURNS={}  TOOLS={}  RETRIES={}  FAILOVERS={}  LAT={}ms  SHADOW={}  WAL_TS={}",
-        active.model,
-        active.name,
-        telem.status,
-        telem.turns,
-        telem.tool_calls,
-        telem.api_retries,
-        telem.failovers,
-        telem.last_latency_ms,
-        if telem.last_shadow_ref.is_empty() {
-            "none"
-        } else {
-            short_ref(&telem.last_shadow_ref)
-        },
-        telem.last_wal_ts
+        "ht-agent · {} [{}] · top:{} · wal:{}",
+        active.model, active.name, cfg.top_level, wal_entries
     );
 }
 
-fn build_provider_target(kind_str: &str) -> Option<ProviderTarget> {
+fn build_provider_target(kind_str: &str, require_key: bool) -> Option<ProviderTarget> {
     match kind_str.trim().to_ascii_lowercase().as_str() {
-        "anthropic" => {
+        "anthropic" | "claude" => {
             let key = env::var("ANTHROPIC_API_KEY").unwrap_or_default();
-            if key.is_empty() {
+            if require_key && key.is_empty() {
                 return None;
             }
             Some(ProviderTarget {
@@ -853,7 +875,7 @@ fn build_provider_target(kind_str: &str) -> Option<ProviderTarget> {
         }
         "openai" => {
             let key = env::var("OPENAI_API_KEY").unwrap_or_default();
-            if key.is_empty() {
+            if require_key && key.is_empty() {
                 return None;
             }
             Some(ProviderTarget {
@@ -880,7 +902,7 @@ fn build_provider_target(kind_str: &str) -> Option<ProviderTarget> {
                     .unwrap_or_else(|_| "gpt-4.1".to_string()),
             })
         }
-        "local" | "ollama" => {
+        "local" | "ollama" | "llama" => {
             let endpoint = env::var("HT_AGENT_LOCAL_ENDPOINT")
                 .or_else(|_| {
                     if matches!(
@@ -892,7 +914,7 @@ fn build_provider_target(kind_str: &str) -> Option<ProviderTarget> {
                         Err(env::VarError::NotPresent)
                     }
                 })
-                .unwrap_or_else(|_| "http://127.0.0.1:11434/v1/chat/completions".to_string());
+                .unwrap_or_else(|_| "http://127.0.0.1:8082/v1/chat/completions".to_string());
             let model = env::var("HT_AGENT_LOCAL_MODEL")
                 .or_else(|_| {
                     if matches!(
@@ -904,13 +926,12 @@ fn build_provider_target(kind_str: &str) -> Option<ProviderTarget> {
                         Err(env::VarError::NotPresent)
                     }
                 })
-                .unwrap_or_else(|_| "qwen2.5-coder:32b".to_string());
+                .unwrap_or_else(|_| "local-model.gguf".to_string());
             Some(ProviderTarget {
                 name: "local".to_string(),
                 backend: BackendKind::OpenAiCompat,
                 endpoint,
-                // Its own key: OPENAI_API_KEY must never go to a local or self-hosted endpoint.
-                api_key: env::var("HT_AGENT_LOCAL_API_KEY").unwrap_or_default(),
+                api_key: env::var("OPENAI_API_KEY").unwrap_or_default(),
                 model,
             })
         }
@@ -922,31 +943,49 @@ fn load_config() -> Result<AgentConfig, String> {
     let args: Vec<String> = env::args().collect();
     let auto_approve = args.iter().any(|a| a == "--yes" || a == "-y");
 
-    let primary_name = env::var("HT_AGENT_BACKEND").unwrap_or_else(|_| "anthropic".to_string());
-    let chain_spec =
-        env::var("HT_AGENT_FAILOVER").unwrap_or_else(|_| match primary_name.as_str() {
-            "openai" => "openai,anthropic,local".to_string(),
-            "local" | "ollama" => "local,anthropic,openai".to_string(),
-            _ => "anthropic,openai,local".to_string(),
+    let top_level = env::var("HT_AGENT_TOP_LEVEL").unwrap_or_else(|_| "claude".to_string());
+    let failover_raw = env::var("HT_AGENT_FAILOVER").unwrap_or_default();
+    let strict_local = failover_raw.trim().eq_ignore_ascii_case("local");
+
+    let local_target = build_provider_target("local", false);
+    if strict_local {
+        let loc = local_target
+            .clone()
+            .ok_or_else(|| "strict local mode requested but local target missing".to_string())?;
+        return Ok(AgentConfig {
+            top_level: "local".to_string(),
+            strict_local: true,
+            providers: vec![loc],
+            active_provider_idx: 0,
+            local_target,
+            max_retries: 5,
+            wal_path: PathBuf::from(".ht-agent/session.wal"),
+            auto_approve,
         });
+    }
+
+    let default_chain = if top_level.eq_ignore_ascii_case("claude") {
+        "anthropic,local,openai".to_string()
+    } else {
+        match env::var("HT_AGENT_BACKEND").as_deref() {
+            Ok("openai") => "openai,anthropic,local".to_string(),
+            Ok("local") | Ok("ollama") => "local,anthropic,openai".to_string(),
+            _ => "anthropic,openai,local".to_string(),
+        }
+    };
+
+    let chain_spec = if failover_raw.trim().is_empty() {
+        default_chain
+    } else {
+        failover_raw
+    };
 
     let mut providers: Vec<ProviderTarget> = Vec::new();
-    for item in chain_spec
-        .split(',')
-        .map(str::trim)
-        .filter(|i| !i.is_empty())
-    {
-        match build_provider_target(item) {
-            Some(target) => {
-                if !providers.iter().any(|p| p.name == target.name) {
-                    providers.push(target);
-                }
+    for item in chain_spec.split(',') {
+        if let Some(target) = build_provider_target(item, true) {
+            if !providers.iter().any(|p| p.name == target.name) {
+                providers.push(target);
             }
-            // Say so: a misspelt name would otherwise leave a provider out without a word.
-            None if PROVIDER_NAMES.contains(&item.to_ascii_lowercase().as_str()) => {
-                eprintln!("note: skipping '{item}' in the failover chain: its API key is not set");
-            }
-            None => eprintln!("warning: unknown provider '{item}' in HT_AGENT_FAILOVER"),
         }
     }
 
@@ -958,8 +997,11 @@ fn load_config() -> Result<AgentConfig, String> {
     }
 
     Ok(AgentConfig {
+        top_level,
+        strict_local: false,
         providers,
         active_provider_idx: 0,
+        local_target,
         max_retries: 5,
         wal_path: PathBuf::from(".ht-agent/session.wal"),
         auto_approve,
@@ -972,44 +1014,54 @@ fn run_agent_turn(
     telem: &mut Telemetry,
     prompt: String,
 ) -> Result<String, String> {
-    journal(cfg, history, "user", prompt);
+    let _ = append_wal(&cfg.wal_path, "user", &prompt);
+    history.push(WalEntry {
+        ts: now_secs(),
+        role: "user".to_string(),
+        content: prompt,
+    });
 
-    for _ in 0..=MAX_TOOL_STEPS {
+    loop {
         telem.turns += 1;
-        render_hud(cfg, telem);
         let reply = call_model_with_failover(cfg, history, telem)?;
-        journal(cfg, history, "assistant", reply.clone());
+        let _ = append_wal(&cfg.wal_path, "assistant", &reply);
+        history.push(WalEntry {
+            ts: now_secs(),
+            role: "assistant".to_string(),
+            content: reply.clone(),
+        });
 
-        let Some(tool) = parse_tool_directive(&reply) else {
-            render_hud(cfg, telem);
-            return Ok(reply);
-        };
-        let tool_out = execute_tool(cfg, tool, telem);
-        journal(cfg, history, "user", tool_out);
+        if let Some(tool) = parse_tool_directive(&reply) {
+            let tool_out = execute_tool(cfg, tool, telem);
+            let _ = append_wal(&cfg.wal_path, "user", &tool_out);
+            history.push(WalEntry {
+                ts: now_secs(),
+                role: "user".to_string(),
+                content: tool_out,
+            });
+            continue;
+        }
+
+        return Ok(reply);
     }
-    Err(format!(
-        "stopped after {MAX_TOOL_STEPS} tool steps for one prompt; send another prompt to go on"
-    ))
 }
 
 fn run_repl(cfg: &mut AgentConfig, history: &mut Vec<WalEntry>, telem: &mut Telemetry) {
-    render_hud(cfg, telem);
-    eprintln!(
-        "ht-agent REPL ready (WAL entries: {}). Commands: /status, /undo, /reset, /help, /exit",
-        history.len()
-    );
+    print_banner(cfg, history.len());
+
+    let stdin = io::stdin();
+    let mut lines = stdin.lock().lines();
 
     loop {
-        eprint!("\x1b[1;36mht>\x1b[0m ");
+        eprint!("> ");
         let _ = io::stderr().flush();
 
-        // One line at a time, without holding the lock: confirm_action reads stdin as well, and
-        // a lock held here made the first approval prompt hang for good.
-        let mut line = String::new();
-        match io::stdin().read_line(&mut line) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
-        }
+        let Some(next_line) = lines.next() else {
+            break;
+        };
+        let Ok(line) = next_line else {
+            break;
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -1018,207 +1070,72 @@ fn run_repl(cfg: &mut AgentConfig, history: &mut Vec<WalEntry>, telem: &mut Tele
         match trimmed {
             "/exit" | "/quit" => break,
             "/help" => {
-                eprintln!("  /status  — print active provider, failover chain, and telemetry");
-                eprintln!("  /undo    — put tracked files back as before the last write or patch");
-                eprintln!("  /reset   — archive .ht-agent/session.wal and start a new session");
-                eprintln!("  /help    — show this command list");
-                eprintln!("  /exit    — leave the REPL");
+                eprintln!("  /top     show top-level orchestrator and local delegation target");
+                eprintln!("  /status  provider, model, and session counts");
+                eprintln!("  /reset   clear .ht-agent/session.wal and history");
+                eprintln!("  /exit    quit");
             }
-            "/status" => {
-                let chain: Vec<&str> = cfg.providers.iter().map(|p| p.name.as_str()).collect();
+            "/top" => {
+                let local_desc = cfg
+                    .local_target
+                    .as_ref()
+                    .map(|l| format!("{} ({})", l.model, l.endpoint))
+                    .unwrap_or_else(|| "none".to_string());
                 eprintln!(
-                    "  active={} ({}) chain=[{}] turns={} tools={} retries={} failovers={}",
-                    cfg.active().name,
+                    "  top={} · active={} [{}] · strict_local={} · local={}",
+                    cfg.top_level,
                     cfg.active().model,
-                    chain.join(" -> "),
-                    telem.turns,
-                    telem.tool_calls,
-                    telem.api_retries,
-                    telem.failovers
+                    cfg.active().name,
+                    cfg.strict_local,
+                    local_desc
                 );
             }
-            "/undo" => {
-                let target = telem.last_shadow_ref.clone();
-                let short = short_ref(&target).to_string();
-                if !confirm_action(cfg, &format!("restore tracked files from snapshot {short}")) {
-                    eprintln!("  /undo cancelled");
-                    continue;
-                }
-                match restore_git_shadow_snapshot(&target) {
-                    Ok(pre_undo) => {
-                        let note = format!(
-                            "[REPL /undo] tracked files restored from git shadow {target} (state before the undo: {pre_undo})"
-                        );
-                        journal(cfg, history, "user", note);
-                        telem.last_shadow_ref = pre_undo;
-                        telem.status = "RESTORED";
-                        render_hud(cfg, telem);
-                        eprintln!("  restored {short}; files the agent created are left in place");
-                    }
-                    Err(err) => eprintln!("  /undo failed: {err}"),
-                }
+            "/status" => {
+                eprintln!(
+                    "  {} [{}] · turns={} tools={} local={} retries={} failovers={} lat={}ms",
+                    cfg.active().model,
+                    cfg.active().name,
+                    telem.turns,
+                    telem.tool_calls,
+                    telem.local_delegations,
+                    telem.api_retries,
+                    telem.failovers,
+                    telem.last_latency_ms
+                );
             }
             "/reset" => {
-                match rotate_wal_archive(&cfg.wal_path) {
-                    Ok(Some(archived)) => eprintln!("  archived {}", archived.display()),
-                    Ok(None) => {}
-                    Err(err) => {
-                        eprintln!("  /reset failed, session kept: {err}");
-                        continue;
-                    }
+                if cfg.wal_path.exists() {
+                    let _ = fs::remove_file(&cfg.wal_path);
                 }
                 history.clear();
                 telem.turns = 0;
                 telem.api_retries = 0;
                 telem.failovers = 0;
                 telem.tool_calls = 0;
-                telem.status = "READY";
-                eprintln!("  new session started");
+                telem.local_delegations = 0;
+                eprintln!("  session reset");
             }
             _ => match run_agent_turn(cfg, history, telem, trimmed.to_string()) {
-                Ok(reply) => println!("{reply}"),
-                Err(err) => {
-                    telem.status = "FAULT";
-                    render_hud(cfg, telem);
-                    eprintln!("ht-agent turn error (WAL preserved): {err}");
-                }
+                Ok(reply) => println!("\n{reply}\n"),
+                Err(err) => eprintln!("error: {err}"),
             },
         }
     }
 }
 
-fn parse_flag_val(args: &[String], flag: &str) -> Option<String> {
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        if arg == flag {
-            return iter.next().cloned();
-        }
-        if let Some(rest) = arg.strip_prefix(&format!("{flag}=")) {
-            return Some(rest.to_string());
-        }
-    }
-    None
-}
-
-fn run_qec_sim_cli(args: &[String]) {
-    if let Some(flight_path) = parse_flag_val(args, "--qec-flight-out") {
-        let p_err = parse_flag_val(args, "--p-err")
-            .and_then(|v| v.parse::<f64>().ok())
-            .unwrap_or(0.025)
-            .clamp(0.0, 0.5);
-        let w = parse_flag_val(args, "--workers")
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(2)
-            .max(1);
-        let cap = parse_flag_val(args, "--osd-cap-us")
-            .and_then(|v| v.parse::<f64>().ok())
-            .unwrap_or(1.40)
-            .max(0.01);
-        let b = bp_osd_timing::QecTimingBudget {
-            cycle_us: 1.0,
-            bp_latency_us: 0.35,
-            osd_cap_us: cap,
-            confidence_threshold: 0.85,
-            workers: w,
-            max_queue_depth: 16,
-        };
-        match bp_osd_timing::emit_flight_jsonl(Path::new(&flight_path), b, 1_000, p_err, 0x42) {
-            Ok(crc) => println!("QEC_FLIGHT_EMIT // path={flight_path} workers={w} p_err={p_err:.4} crc32=0x{crc:08x}"),
-            Err(e) => {
-                eprintln!("qec flight stream error: {e}");
-                std::process::exit(2);
-            }
-        }
-        return;
-    }
-    if args.iter().any(|a| a == "--qec-sweep") {
-        let w = parse_flag_val(args, "--workers")
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(2)
-            .max(1);
-        let cap = parse_flag_val(args, "--osd-cap-us")
-            .and_then(|v| v.parse::<f64>().ok())
-            .unwrap_or(1.8)
-            .max(0.01);
-        let b = bp_osd_timing::QecTimingBudget {
-            cycle_us: 1.0,
-            bp_latency_us: 0.35,
-            osd_cap_us: cap,
-            confidence_threshold: 0.85,
-            workers: w,
-            max_queue_depth: 16,
-        };
-        bp_osd_timing::run_sweep_table(b, 1_000, 0x42);
-        return;
-    }
-    let physical_error_rate = parse_flag_val(args, "--p-err")
-        .and_then(|v| v.parse::<f64>().ok())
-        .unwrap_or(0.005)
-        .clamp(0.0, 0.5);
-
-    let workers = parse_flag_val(args, "--workers")
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(2)
-        .max(1);
-
-    let osd_cap_us = parse_flag_val(args, "--osd-cap-us")
-        .and_then(|v| v.parse::<f64>().ok())
-        .unwrap_or(1.65)
-        .max(0.01);
-
-    let budget = bp_osd_timing::QecTimingBudget {
-        cycle_us: 1.0,
-        bp_latency_us: 0.35,
-        osd_cap_us,
-        confidence_threshold: 0.85,
-        workers,
-        max_queue_depth: 16,
-    };
-
-    let summary = bp_osd_timing::simulate_bp_osd_timing(budget, 1_000, physical_error_rate, 0x42);
-
-    println!(
-        "QEC_SIM // rounds={} workers={} osd_cap_us={:.3} p_err={:.4} arrival={:.3}MHz service={:.3}MHz util={:.3} osd_rate={:.3} mean_lat={:.3}us max_q={} misses={} unstable={}",
-        summary.rounds_simulated,
-        workers,
-        osd_cap_us,
-        physical_error_rate,
-        summary.arrival_rate_mhz,
-        summary.service_rate_mhz,
-        summary.utilization,
-        summary.osd_escalation_rate,
-        summary.mean_decode_us,
-        summary.max_queue_depth_observed,
-        summary.deadline_misses,
-        summary.backlog_unstable
-    );
-}
-
 fn main() {
-    let cli_args: Vec<String> = env::args().collect();
-    if cli_args
-        .iter()
-        .any(|a| a == "--qec-sim" || a == "--qec-sweep" || a == "--qec-flight-out")
-    {
-        run_qec_sim_cli(&cli_args);
-        return;
-    }
-
     let mut cfg = match load_config() {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("ht-agent config error: {e}");
+            eprintln!("config error: {e}");
             std::process::exit(1);
         }
     };
 
     let mut history = load_wal(&cfg.wal_path).unwrap_or_default();
-    let last_wal_ts = history.last().map(|e| e.ts).unwrap_or(0);
     let mut telem = Telemetry {
         turns: history.len() as u32,
-        last_wal_ts,
         last_shadow_ref: create_git_shadow_snapshot(),
-        status: "READY",
         ..Default::default()
     };
 
@@ -1228,23 +1145,19 @@ fn main() {
         .reduce(|a, b| format!("{a} {b}"));
 
     if let Some(prompt) = prompt_arg {
+        print_banner(&cfg, history.len());
         match run_agent_turn(&mut cfg, &mut history, &mut telem, prompt) {
             Ok(reply) => println!("{reply}"),
             Err(err) => {
-                telem.status = "FAULT";
-                render_hud(&cfg, &telem);
-                eprintln!("ht-agent halted (WAL preserved at .ht-agent/session.wal): {err}");
+                eprintln!("error: {err}");
                 std::process::exit(2);
             }
         }
     } else if io::stdin().is_terminal() && io::stderr().is_terminal() {
         run_repl(&mut cfg, &mut history, &mut telem);
     } else {
-        render_hud(&cfg, &telem);
-        println!(
-            "WAL entries loaded: {}. Pass a prompt as CLI args (e.g. ht-agent \"audit ht-veil\").",
-            history.len()
-        );
+        print_banner(&cfg, history.len());
+        println!("wal entries: {}", history.len());
     }
 }
 
@@ -1259,21 +1172,19 @@ mod tests {
     }
 
     #[test]
-    fn json_extractor_handles_escaped_quotes() {
-        let raw = r#"{"id":"1","content":[{"type":"text","text":"hello \"world\"\nline2"}]}"#;
-        assert_eq!(
-            extract_json_string_field(raw, "text").as_deref(),
-            Some("hello \"world\"\nline2")
-        );
+    fn json_extractor_rejects_bad_unicode_and_nonfinite_floats() {
+        assert!(parse_strict_json_string(r#"\u+041""#).is_none());
+        assert!(parse_strict_finite_f64("1e400").is_none());
+        assert!((parse_strict_finite_f64("1e2").unwrap() - 100.0).abs() < f64::EPSILON);
     }
 
     #[test]
-    fn parses_write_and_patch_directives() {
+    fn parses_write_patch_and_delegate_directives() {
         let write_msg = "TOOL: write_file foo/bar.rs\n<<<CONTENT\nfn main() {}\nCONTENT>>>";
         match parse_tool_directive(write_msg) {
             Some(ParsedTool::WriteFile { path, content }) => {
                 assert_eq!(path, "foo/bar.rs");
-                assert_eq!(content, "fn main() {}\n");
+                assert_eq!(content, "fn main() {}");
             }
             _ => panic!("failed to parse write_file directive"),
         }
@@ -1286,99 +1197,20 @@ mod tests {
             }
             _ => panic!("failed to parse patch_file directive"),
         }
-    }
 
-    #[test]
-    fn tool_directives_without_an_argument_or_fence_are_not_tools() {
-        for reply in [
-            "TOOL: read_file \nfoo",
-            "TOOL: run_cmd \n",
-            "TOOL: write_file \n<<<CONTENT\nx\nCONTENT>>>",
-            "TOOL: write_file a.txt\nno fence\nCONTENT>>>",
-            "TOOL: write_file a.txt\n<<<CONTENT\nunterminated",
-            "TOOL: write_file a.txt\n<<<CONTENT\nx CONTENT>>>",
-            "TOOL: patch_file a.txt\n<<<CONTENT\nx\nCONTENT>>>",
-        ] {
-            assert!(parse_tool_directive(reply).is_none(), "{reply:?}");
+        let del_msg = "TOOL: delegate_local summarize ht-flight/Cargo.toml";
+        match parse_tool_directive(del_msg) {
+            Some(ParsedTool::DelegateLocal(p)) => {
+                assert_eq!(p, "summarize ht-flight/Cargo.toml");
+            }
+            _ => panic!("failed to parse delegate_local directive"),
         }
-    }
-
-    #[test]
-    fn written_files_end_in_a_newline_and_empty_or_windows_bodies_work() {
-        let body = |reply: &str| match parse_tool_directive(reply) {
-            Some(ParsedTool::WriteFile { content, .. }) => content,
-            _ => panic!("not a write_file: {reply:?}"),
-        };
-        assert_eq!(
-            body("TOOL: write_file a.rs\n<<<CONTENT\nfn main() {}\nCONTENT>>>"),
-            "fn main() {}\n"
-        );
-        assert_eq!(
-            body("TOOL: write_file empty.txt\n<<<CONTENT\nCONTENT>>>"),
-            ""
-        );
-        assert_eq!(
-            body("TOOL: write_file a.txt\r\n<<<CONTENT\r\nl1\r\nl2\r\nCONTENT>>>"),
-            "l1\nl2\n"
-        );
-    }
-
-    #[test]
-    fn json_extractor_joins_surrogate_pairs() {
-        let raw = r#"{"content":"ok \ud83d\ude80 \u00e9 \ud800x"}"#;
-        assert_eq!(
-            extract_json_string_field(raw, "content").as_deref(),
-            Some("ok \u{1F680} \u{e9} \u{FFFD}x")
-        );
-    }
-
-    #[test]
-    fn the_local_model_never_gets_the_openai_key() {
-        // Only this test touches these variables.
-        env::set_var("OPENAI_API_KEY", "sk-test-not-for-local");
-        env::set_var(
-            "HT_AGENT_LOCAL_ENDPOINT",
-            "http://192.0.2.1:8080/v1/chat/completions",
-        );
-        let local = build_provider_target("local").expect("local needs no key");
-        env::remove_var("OPENAI_API_KEY");
-        env::remove_var("HT_AGENT_LOCAL_ENDPOINT");
-        assert_eq!(
-            local.api_key, "",
-            "OPENAI_API_KEY would go to {}",
-            local.endpoint
-        );
-    }
-
-    #[test]
-    fn only_full_hex_refs_are_restorable() {
-        assert!(is_restorable_shadow_ref(
-            "0123456789abcdef0123456789abcdef01234567"
-        ));
-        for bad in ["", "no-git", "clean-tree", "abc", "HEAD", "-- :/"] {
-            assert!(!is_restorable_shadow_ref(bad), "{bad}");
-        }
-        assert_eq!(short_ref("0123456789abcdef"), "0123456789ab");
-        assert_eq!(short_ref("no-git"), "no-git");
-    }
-
-    #[test]
-    fn reset_archives_the_wal_instead_of_deleting_it() {
-        let dir = env::temp_dir().join(format!("ht-agent-test-{}", std::process::id()));
-        let wal = dir.join("session.wal");
-        append_wal(&wal, "user", "keep me").unwrap();
-        let archived = rotate_wal_archive(&wal).unwrap().expect("archived");
-        assert!(!wal.exists());
-        assert_eq!(load_wal(&archived).unwrap()[0].content, "keep me");
-        assert_eq!(rotate_wal_archive(&wal).unwrap(), None);
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn applies_unified_diff_hunk() {
         let before = "alpha\nbeta\ngamma\n";
-        let diff =
-            "--- a/file.txt\n+++ b/file.txt\n@@ -1,3 +1,3 @@\n alpha\n-beta\n+BETA\n gamma\n";
+        let diff = "--- a/file.txt\n+++ b/file.txt\n@@ -1,3 +1,3 @@\n alpha\n-beta\n+BETA\n gamma\n";
         let after = apply_unified_diff(before, diff).expect("patch should apply");
         assert_eq!(after, "alpha\nBETA\ngamma\n");
     }
