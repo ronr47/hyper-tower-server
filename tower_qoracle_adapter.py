@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import sys
 
-KERNEL_ROOT = Path.home()
+# llm_kernel lives outside this repository; LLM_KERNEL_ROOT is the folder that holds it.
+KERNEL_ROOT = Path(os.environ.get("LLM_KERNEL_ROOT", str(Path.home())))
 if str(KERNEL_ROOT) not in sys.path:
     sys.path.insert(0, str(KERNEL_ROOT))
 

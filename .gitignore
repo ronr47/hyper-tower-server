@@ -7,10 +7,15 @@
 *.so
 target/
 
-# Private keys & node secrets
-configuration_keys/*private*
-configuration_keys/phone.conf
+# Keys: only the public halves are tracked. Everything else in that folder stays local.
+configuration_keys/*
+!configuration_keys/phone_public
+!configuration_keys/publickey
+!configuration_keys/server_public
 .bastion.seal
+
+# An older copy of the crate above it; kept on disk, no longer tracked.
+sandboxes/native_high_performance/native_high_performance/
 
 # Compiled sovereign binaries (rebuilt via hts_ctl sovereign-build)
 bin/*
@@ -22,3 +27,6 @@ bin/*
 .qoracle.ground
 .qsnap/
 systemd/
+sandboxes/*/target/
+native_high_performance/native_high_performance
+.ht-agent/*.wal

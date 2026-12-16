@@ -1,0 +1,17 @@
+[workspace]
+
+[package]
+name = "ht-flight"
+version = "0.1.0"
+edition = "2021"
+description = "Lock-free shared-memory flight recorder and post-mortem dumper for Hyper-Tower-Server"
+
+[[bin]]
+name = "ht-flight-dump"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
