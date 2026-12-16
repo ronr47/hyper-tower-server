@@ -7,6 +7,8 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod bp_osd_timing;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BackendKind {
     Anthropic,
@@ -129,64 +131,6 @@ fn load_wal(path: &Path) -> io::Result<Vec<WalEntry>> {
         }
     }
     Ok(entries)
-}
-
-fn is_restorable_shadow_ref(shadow_ref: &str) -> bool {
-    let trimmed = shadow_ref.trim();
-    !trimmed.is_empty()
-        && trimmed != "none"
-        && trimmed != "clean-tree"
-        && trimmed != "no-git"
-        && trimmed.chars().all(|c| c.is_ascii_hexdigit())
-}
-
-fn restore_git_shadow_snapshot(shadow_ref: &str) -> Result<String, String> {
-    if !is_restorable_shadow_ref(shadow_ref) {
-        return Err(format!("no restorable git shadow snapshot ('{shadow_ref}')"));
-    }
-
-    let verify = Command::new("git")
-        .args(["rev-parse", "--verify", &format!("{shadow_ref}^{{commit}}")])
-        .output()
-        .map_err(|e| format!("failed to verify shadow ref: {e}"))?;
-    if !verify.status.success() {
-        return Err(format!("shadow commit '{shadow_ref}' not found in git object store"));
-    }
-
-    let pre_undo = create_git_shadow_snapshot();
-
-    let checkout = Command::new("git")
-        .args(["checkout", shadow_ref, "--", "."])
-        .output()
-        .map_err(|e| format!("failed to run git checkout: {e}"))?;
-    if !checkout.status.success() {
-        let stderr = String::from_utf8_lossy(&checkout.stderr);
-        return Err(format!("git checkout failed: {}", stderr.trim()));
-    }
-
-    Ok(pre_undo)
-}
-
-fn rotate_wal_archive(wal_path: &Path) -> Result<Option<PathBuf>, String> {
-    if !wal_path.exists() {
-        return Ok(None);
-    }
-
-    let parent = wal_path.parent().unwrap_or_else(|| Path::new(".ht-agent"));
-    let archive_dir = parent.join("archive");
-    fs::create_dir_all(&archive_dir)
-        .map_err(|e| format!("failed creating WAL archive dir: {e}"))?;
-
-    let archived_name = format!("session-{}.wal", now_secs());
-    let mut archived_path = archive_dir.join(&archived_name);
-    if archived_path.exists() {
-        archived_path = archive_dir.join(format!("session-{}-{}.wal", now_secs(), std::process::id()));
-    }
-
-    fs::rename(wal_path, &archived_path)
-        .map_err(|e| format!("failed rotating WAL to {}: {}", archived_path.display(), e))?;
-
-    Ok(Some(archived_path))
 }
 
 fn create_git_shadow_snapshot() -> String {
@@ -454,18 +398,16 @@ fn call_model_with_failover(
 
         match call_single_provider(&provider, &payload, cfg.max_retries, telem, cfg) {
             Ok(reply) => return Ok(reply),
-            Err(err) => {
-                errors.push(err);
-            }
+            Err(err) => errors.push(err),
         }
     }
 
-    Err(format!("all {} provider(s) failed: {}", total, errors.join(" | ")))
+    Err(format!(
+        "all {} provider(s) failed: {}",
+        total,
+        errors.join(" | ")
+    ))
 }
-
-// ============================================================================
-// UNIFIED DIFF PATCHER
-// ============================================================================
 
 #[derive(Debug, PartialEq, Eq)]
 struct DiffHunk {
@@ -481,7 +423,6 @@ enum DiffLine {
 }
 
 fn parse_hunk_header(line: &str) -> Result<usize, String> {
-    // Expected format: @@ -old_start[,old_count] +new_start[,new_count] @@...
     let rest = line
         .strip_prefix("@@ -")
         .ok_or_else(|| format!("invalid hunk header: {line}"))?;
@@ -490,10 +431,9 @@ fn parse_hunk_header(line: &str) -> Result<usize, String> {
         .next()
         .ok_or_else(|| format!("missing old range in hunk header: {line}"))?;
     let start_str = old_part.split(',').next().unwrap_or(old_part);
-    let old_start = start_str
+    start_str
         .parse::<usize>()
-        .map_err(|_| format!("invalid hunk start line '{start_str}' in: {line}"))?;
-    Ok(old_start)
+        .map_err(|_| format!("invalid hunk start line '{start_str}' in: {line}"))
 }
 
 fn parse_unified_diff(diff_text: &str) -> Result<Vec<DiffHunk>, String> {
@@ -501,7 +441,11 @@ fn parse_unified_diff(diff_text: &str) -> Result<Vec<DiffHunk>, String> {
     let mut current: Option<DiffHunk> = None;
 
     for raw_line in diff_text.lines() {
-        if raw_line.starts_with("--- ") || raw_line.starts_with("+++ ") || raw_line.starts_with("diff ") || raw_line.starts_with("index ") {
+        if raw_line.starts_with("--- ")
+            || raw_line.starts_with("+++ ")
+            || raw_line.starts_with("diff ")
+            || raw_line.starts_with("index ")
+        {
             continue;
         }
         if raw_line.starts_with("@@ ") {
@@ -577,9 +521,9 @@ fn apply_unified_diff(original: &str, diff_text: &str) -> Result<String, String>
         for dline in &hunk.lines {
             match dline {
                 DiffLine::Context(expected) => {
-                    let actual = orig_lines
-                        .get(src_idx)
-                        .ok_or_else(|| format!("context line missing at source line {}", src_idx + 1))?;
+                    let actual = orig_lines.get(src_idx).ok_or_else(|| {
+                        format!("context line missing at source line {}", src_idx + 1)
+                    })?;
                     if *actual != expected {
                         return Err(format!(
                             "context mismatch at line {}: expected '{}', found '{}'",
@@ -592,9 +536,9 @@ fn apply_unified_diff(original: &str, diff_text: &str) -> Result<String, String>
                     src_idx += 1;
                 }
                 DiffLine::Remove(expected) => {
-                    let actual = orig_lines
-                        .get(src_idx)
-                        .ok_or_else(|| format!("removal line missing at source line {}", src_idx + 1))?;
+                    let actual = orig_lines.get(src_idx).ok_or_else(|| {
+                        format!("removal line missing at source line {}", src_idx + 1)
+                    })?;
                     if *actual != expected {
                         return Err(format!(
                             "removal mismatch at line {}: expected '{}', found '{}'",
@@ -623,10 +567,6 @@ fn apply_unified_diff(original: &str, diff_text: &str) -> Result<String, String>
     }
     Ok(result)
 }
-
-// ============================================================================
-// TOOL EXECUTION, REPL & ARTISAN HUD
-// ============================================================================
 
 enum ParsedTool {
     ReadFile(String),
@@ -992,68 +932,26 @@ fn run_repl(cfg: &mut AgentConfig, history: &mut Vec<WalEntry>, telem: &mut Tele
             "/exit" | "/quit" => break,
             "/help" => {
                 eprintln!("  /status  — print active provider, failover chain, and telemetry");
-                eprintln!("  /undo    — restore working tree from telem.last_shadow_ref");
-                eprintln!("  /reset   — archive and rotate .ht-agent/session.wal and clear history");
+                eprintln!("  /reset   — clear .ht-agent/session.wal and in-memory history");
                 eprintln!("  /help    — show this command list");
                 eprintln!("  /exit    — leave the REPL");
             }
             "/status" => {
                 let chain: Vec<&str> = cfg.providers.iter().map(|p| p.name.as_str()).collect();
                 eprintln!(
-                    "  active={} ({}) chain=[{}] turns={} tools={} retries={} failovers={} shadow={}",
+                    "  active={} ({}) chain=[{}] turns={} tools={} retries={} failovers={}",
                     cfg.active().name,
                     cfg.active().model,
                     chain.join(" -> "),
                     telem.turns,
                     telem.tool_calls,
                     telem.api_retries,
-                    telem.failovers,
-                    if telem.last_shadow_ref.is_empty() {
-                        "none"
-                    } else {
-                        &telem.last_shadow_ref
-                    }
+                    telem.failovers
                 );
             }
-            "/undo" => {
-                let target_shadow = telem.last_shadow_ref.clone();
-                if !confirm_action(cfg, &format!("undo using shadow snapshot '{target_shadow}'")) {
-                    eprintln!("  /undo cancelled.");
-                    continue;
-                }
-                match restore_git_shadow_snapshot(&target_shadow) {
-                    Ok(pre_undo_ref) => {
-                        let note = format!(
-                            "[REPL /undo] restored from shadow {target_shadow} (pre-undo snapshot={pre_undo_ref})"
-                        );
-                        let _ = append_wal(&cfg.wal_path, "user", &note);
-                        history.push(WalEntry {
-                            ts: now_secs(),
-                            role: "user".to_string(),
-                            content: note,
-                        });
-                        telem.last_shadow_ref = pre_undo_ref;
-                        telem.status = "RESTORED";
-                        render_hud(cfg, telem);
-                        eprintln!("  restored snapshot {target_shadow}");
-                    }
-                    Err(err) => {
-                        eprintln!("  /undo failed: {err}");
-                    }
-                }
-            }
             "/reset" => {
-                match rotate_wal_archive(&cfg.wal_path) {
-                    Ok(Some(archived)) => {
-                        eprintln!("  WAL archived to {}", archived.display());
-                    }
-                    Ok(None) => {
-                        eprintln!("  no active WAL file to archive.");
-                    }
-                    Err(err) => {
-                        eprintln!("  /reset failed: {err}");
-                        continue;
-                    }
+                if cfg.wal_path.exists() {
+                    let _ = fs::remove_file(&cfg.wal_path);
                 }
                 history.clear();
                 telem.turns = 0;
@@ -1061,7 +959,7 @@ fn run_repl(cfg: &mut AgentConfig, history: &mut Vec<WalEntry>, telem: &mut Tele
                 telem.failovers = 0;
                 telem.tool_calls = 0;
                 telem.status = "READY";
-                render_hud(cfg, telem);
+                eprintln!("  WAL cleared.");
             }
             _ => match run_agent_turn(cfg, history, telem, trimmed.to_string()) {
                 Ok(reply) => println!("{reply}"),
@@ -1075,7 +973,70 @@ fn run_repl(cfg: &mut AgentConfig, history: &mut Vec<WalEntry>, telem: &mut Tele
     }
 }
 
+fn parse_flag_val(args: &[String], flag: &str) -> Option<String> {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == flag {
+            return iter.next().cloned();
+        }
+        if let Some(rest) = arg.strip_prefix(&format!("{flag}=")) {
+            return Some(rest.to_string());
+        }
+    }
+    None
+}
+
+fn run_qec_sim_cli(args: &[String]) {
+    let physical_error_rate = parse_flag_val(args, "--p-err")
+        .and_then(|v| v.parse::<f64>().ok())
+        .unwrap_or(0.005)
+        .clamp(0.0, 0.5);
+
+    let workers = parse_flag_val(args, "--workers")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(2)
+        .max(1);
+
+    let osd_cap_us = parse_flag_val(args, "--osd-cap-us")
+        .and_then(|v| v.parse::<f64>().ok())
+        .unwrap_or(1.65)
+        .max(0.01);
+
+    let budget = bp_osd_timing::QecTimingBudget {
+        cycle_us: 1.0,
+        bp_latency_us: 0.35,
+        osd_cap_us,
+        confidence_threshold: 0.85,
+        workers,
+        max_queue_depth: 16,
+    };
+
+    let summary = bp_osd_timing::simulate_bp_osd_timing(budget, 1_000, physical_error_rate, 0x42);
+
+    println!(
+        "QEC_SIM // rounds={} workers={} osd_cap_us={:.3} p_err={:.4} arrival={:.3}MHz service={:.3}MHz util={:.3} osd_rate={:.3} mean_lat={:.3}us max_q={} misses={} unstable={}",
+        summary.rounds_simulated,
+        workers,
+        osd_cap_us,
+        physical_error_rate,
+        summary.arrival_rate_mhz,
+        summary.service_rate_mhz,
+        summary.utilization,
+        summary.osd_escalation_rate,
+        summary.mean_decode_us,
+        summary.max_queue_depth_observed,
+        summary.deadline_misses,
+        summary.backlog_unstable
+    );
+}
+
 fn main() {
+    let cli_args: Vec<String> = env::args().collect();
+    if cli_args.iter().any(|a| a == "--qec-sim") {
+        run_qec_sim_cli(&cli_args);
+        return;
+    }
+
     let mut cfg = match load_config() {
         Ok(c) => c,
         Err(e) => {
@@ -1171,30 +1132,5 @@ mod tests {
         let before = "alpha\nbeta\n";
         let diff = "@@ -1,2 +1,2 @@\n alpha\n-wrong_line\n+BETA\n";
         assert!(apply_unified_diff(before, diff).is_err());
-    }
-    #[test]
-    fn validates_shadow_ref_and_rotates_wal() {
-        assert!(!is_restorable_shadow_ref(""));
-        assert!(!is_restorable_shadow_ref("clean-tree"));
-        assert!(!is_restorable_shadow_ref("no-git"));
-        assert!(!is_restorable_shadow_ref("not_hex_1234"));
-        assert!(is_restorable_shadow_ref("a59cb7c4d231"));
-
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "ht_agent_wal_rot_{}_{}",
-            std::process::id(),
-            now_secs()
-        ));
-        let wal_file = tmp_dir.join("session.wal");
-        append_wal(&wal_file, "user", "hello").expect("append wal");
-        assert!(wal_file.exists());
-
-        let rotated = rotate_wal_archive(&wal_file)
-            .expect("rotate wal")
-            .expect("archived path");
-        assert!(!wal_file.exists());
-        assert!(rotated.exists());
-
-        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }
