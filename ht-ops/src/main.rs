@@ -156,6 +156,9 @@ Type=simple
 Environment=HOME={home}
 # Root must not run a program that a normal user can replace, as in ~/.cargo/bin.
 ExecStart={VEIL_BIN} guard
+# If the guard dies without its Drop running (SIGKILL, OOM), take its rules away, or TCP 22
+# stays closed with nobody listening for knocks. "-": a failure here does not fail the unit.
+ExecStopPost=-{VEIL_BIN} uncloak
 Restart=always
 RestartSec=1
 # Change the firewall, and read the key in the home folder. Nothing else that root can do.

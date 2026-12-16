@@ -140,6 +140,7 @@ fn root_does_not_run_a_program_from_the_home_folder() {
     assert!(home.run(&["systemd"]).status.success());
     let unit = fs::read_to_string(home.0.join("systemd/ht-veil.service")).unwrap();
     assert!(unit.contains("\nExecStart=/usr/local/bin/ht-veil guard\n"));
+    assert!(unit.contains("\nExecStopPost=-/usr/local/bin/ht-veil uncloak\n"));
     let unit = fs::read_to_string(home.0.join("systemd/ht-sentry.service")).unwrap();
     assert!(unit.contains("\nUser=someone\n"));
 }
