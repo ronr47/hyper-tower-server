@@ -44,7 +44,7 @@ impl ChangeLog {
     const CHUNK: usize = 256;
 
     fn push(&mut self, change: Change) {
-        if self.len() % Self::CHUNK == 0 {
+        if self.len().is_multiple_of(Self::CHUNK) {
             self.chunks.push(Arc::new(Vec::with_capacity(Self::CHUNK)));
         }
         if let Some(tail) = self.chunks.last_mut() {
@@ -87,7 +87,7 @@ impl History {
     }
 
     fn record(&mut self, generation: u64, score: i64) {
-        if generation % self.stride != 0 {
+        if !generation.is_multiple_of(self.stride) {
             return;
         }
         self.points.push(score);

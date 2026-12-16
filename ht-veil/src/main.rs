@@ -1,9 +1,11 @@
 mod crypto;
 mod firewall;
 mod sha256;
+mod wire_v2;
 
 use crypto::{compute_mac, ct_eq_16, random_nonce, SecretKey};
 use firewall::FwBackend;
+use sha256::hmac_sha256;
 use std::collections::HashMap;
 use std::env;
 use std::io::{self, IsTerminal, Write};
@@ -12,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use wire_v2::KnockPacketV2;
 
 const DEFAULT_UDP_PORT: u16 = 51899;
 const DEFAULT_TARGET_PORT: u16 = 22;
@@ -19,6 +22,8 @@ const PINHOLE_TTL_SECS: u64 = 20;
 /// How far the two clocks may be apart, and so how long a knock could be used.
 const CLOCK_WINDOW_SECS: u64 = 30;
 
+/// The v1 knock, which the guard takes only with --allow-v1-compat. v2 is in wire_v2.rs.
+///
 /// Wire Packet Layout (48 bytes):
 /// [0..8]   : u64 little-endian UNIX timestamp (seconds)
 /// [8..24]  : 128-bit random nonce
@@ -68,6 +73,43 @@ fn default_key_path() -> PathBuf {
         .or_else(|| env::var("HOME").ok())
         .unwrap_or_else(|| ".".into());
     Path::new(&home).join(".config/ht-veil/veil.key")
+}
+
+/// The words after the subcommand: options, and the rest in order.
+#[derive(Default)]
+struct Opts {
+    rest: Vec<String>,
+    allow_v1_compat: bool,
+    from: Option<IpAddr>,
+    subnet: bool,
+}
+
+/// Reads the options in `known`, and refuses any other word that starts with `--`.
+fn parse_opts(words: &[String], known: &[&str]) -> Result<Opts, String> {
+    let mut opts = Opts::default();
+    let mut words = words.iter();
+    while let Some(word) = words.next() {
+        if !word.starts_with("--") {
+            opts.rest.push(word.clone());
+            continue;
+        }
+        if !known.contains(&word.as_str()) {
+            return Err(format!("unknown option {word}"));
+        }
+        match word.as_str() {
+            "--allow-v1-compat" => opts.allow_v1_compat = true,
+            "--subnet" => opts.subnet = true,
+            "--from" => {
+                let value = words.next().ok_or("--from needs an IP address")?;
+                let ip = value
+                    .parse()
+                    .map_err(|_| format!("--from: {value} is not an IP address"))?;
+                opts.from = Some(ip);
+            }
+            _ => unreachable!("every known option is handled above"),
+        }
+    }
+    Ok(opts)
 }
 
 fn udp_port_arg(arg: Option<&String>) -> Result<u16, ExitCode> {
@@ -145,6 +187,61 @@ pub fn verify_spa_packet(
     Some(nonce_u128)
 }
 
+/// Checks a v2 knock (wire_v2.rs) and records its nonce, as verify_spa_packet does for v1.
+/// `peer` is the address the packet came from: the knock is only valid from the address it names.
+pub fn verify_v2_packet(
+    key: &SecretKey,
+    pkt: &[u8],
+    peer: IpAddr,
+    now_secs: u64,
+    expected_port: u16,
+    not_before: u64,
+    seen_nonces: &mut HashMap<u128, u64>,
+) -> Option<u128> {
+    let knock =
+        KnockPacketV2::decode_and_verify(pkt, peer, now_secs, |m| hmac_sha256(&key.0, m)).ok()?;
+    if knock.target_port != expected_port || knock.timestamp_sec < not_before {
+        return None;
+    }
+    let nonce = u128::from_be_bytes(knock.nonce);
+    if seen_nonces.contains_key(&nonce) {
+        return None;
+    }
+    // The v2 window (wire_v2::MAX_CLOCK_SKEW_SECS) is shorter, so this keeps every nonce long enough.
+    seen_nonces.retain(|_, sent| now_secs.saturating_sub(*sent) <= CLOCK_WINDOW_SECS);
+    seen_nonces.insert(nonce, knock.timestamp_sec);
+    Some(nonce)
+}
+
+/// Any knock the guard takes: v2 always, v1 only when `allow_v1` is set.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_knock(
+    key: &SecretKey,
+    pkt: &[u8],
+    peer: IpAddr,
+    now_secs: u64,
+    expected_port: u16,
+    not_before: u64,
+    seen_nonces: &mut HashMap<u128, u64>,
+    allow_v1: bool,
+) -> Option<u128> {
+    match pkt.len() {
+        wire_v2::PACKET_LEN => verify_v2_packet(
+            key,
+            pkt,
+            peer,
+            now_secs,
+            expected_port,
+            not_before,
+            seen_nonces,
+        ),
+        SPA_PACKET_LEN if allow_v1 => {
+            verify_spa_packet(key, pkt, now_secs, expected_port, not_before, seen_nonces)
+        }
+        _ => None,
+    }
+}
+
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -152,12 +249,14 @@ fn unix_now() -> u64 {
         .as_secs()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_guard(
     is_tty: bool,
     drawn: &mut usize,
     fw: FwBackend,
     udp_port: u16,
     target_port: u16,
+    allow_v1: bool,
     probes_ignored: u64,
     pinholes: &HashMap<IpAddr, (Instant, u128)>,
 ) {
@@ -166,10 +265,11 @@ fn render_guard(
         out.push_str(&format!("\x1b[{}F\x1b[J", *drawn));
     }
     out.push_str(&format!(
-        "HT-VEIL :: mode=DARK-CLOAK :: fw={} :: udp={} -> tcp={} :: probes_ignored={}\n",
+        "HT-VEIL :: mode=DARK-CLOAK :: fw={} :: udp={} -> tcp={} :: wire={} :: probes_ignored={}\n",
         fw.name(),
         udp_port,
         target_port,
+        if allow_v1 { "v2+v1" } else { "v2" },
         probes_ignored
     ));
     out.push_str(
@@ -229,11 +329,18 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         "knock" => {
-            let Some(host) = args.get(2) else {
-                eprintln!("usage: ht-veil knock <host> [udp-port]");
+            let opts = match parse_opts(&args[2..], &["--from", "--subnet"]) {
+                Ok(o) => o,
+                Err(e) => {
+                    eprintln!("ht-veil: {}", e);
+                    return ExitCode::FAILURE;
+                }
+            };
+            let Some(host) = opts.rest.first() else {
+                eprintln!("usage: ht-veil knock <host> [udp-port] [--from <ip>] [--subnet]");
                 return ExitCode::FAILURE;
             };
-            let udp_port = match udp_port_arg(args.get(3)) {
+            let udp_port = match udp_port_arg(opts.rest.get(1)) {
                 Ok(p) => p,
                 Err(code) => return code,
             };
@@ -251,7 +358,6 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let pkt = build_spa_packet(&key, unix_now(), nonce, DEFAULT_TARGET_PORT);
             let sock = match UdpSocket::bind("0.0.0.0:0") {
                 Ok(s) => s,
                 Err(e) => {
@@ -265,18 +371,52 @@ fn main() -> ExitCode {
                 eprintln!("ht-veil: no IPv4 address found for {}", host);
                 return ExitCode::FAILURE;
             };
-            if let Err(e) = sock.send_to(&pkt, dest) {
+            if let Err(e) = sock.connect(dest) {
+                eprintln!("ht-veil: cannot reach {}: {}", dest, e);
+                return ExitCode::FAILURE;
+            }
+            // The guard checks that the knock comes from the address inside it. Without --from that
+            // is this end's own address, which is wrong behind NAT: the guard sees the public one.
+            let from = match opts.from {
+                Some(ip) => ip,
+                None => match sock.local_addr() {
+                    Ok(a) => a.ip(),
+                    Err(e) => {
+                        eprintln!("ht-veil: {}", e);
+                        return ExitCode::FAILURE;
+                    }
+                },
+            };
+            let pkt =
+                KnockPacketV2::new(from, !opts.subnet, DEFAULT_TARGET_PORT, unix_now(), nonce)
+                    .encode_signed(|m| hmac_sha256(&key.0, m));
+            if let Err(e) = sock.send(&pkt) {
                 eprintln!("ht-veil: send failed: {}", e);
                 return ExitCode::FAILURE;
             }
             println!(
-                "HT-VEIL KNOCK :: sent 48B SPA pulse -> {} (no reply is expected; a valid one opens the airlock for {}s)",
-                dest, PINHOLE_TTL_SECS
+                "HT-VEIL KNOCK :: sent {}B v2 knock -> {} from {}{} (no reply is expected; a valid one opens the airlock for {}s)",
+                wire_v2::PACKET_LEN,
+                dest,
+                from,
+                if opts.subnet { " and its subnet" } else { "" },
+                PINHOLE_TTL_SECS
             );
+            if opts.from.is_none() {
+                println!("If this end is behind NAT, knock again with --from <public-ip>.");
+            }
             ExitCode::SUCCESS
         }
         "guard" => {
-            let udp_port = match udp_port_arg(args.get(2)) {
+            let opts = match parse_opts(&args[2..], &["--allow-v1-compat"]) {
+                Ok(o) => o,
+                Err(e) => {
+                    eprintln!("ht-veil: {}", e);
+                    return ExitCode::FAILURE;
+                }
+            };
+            let allow_v1 = opts.allow_v1_compat;
+            let udp_port = match udp_port_arg(opts.rest.first()) {
                 Ok(p) => p,
                 Err(code) => return code,
             };
@@ -332,18 +472,21 @@ fn main() -> ExitCode {
                         fw,
                         udp_port,
                         DEFAULT_TARGET_PORT,
+                        allow_v1,
                         probes_ignored,
                         &pinholes,
                     );
                 }
                 if let Ok((n, src)) = sock.recv_from(&mut buf) {
-                    if let Some(nonce_id) = verify_spa_packet(
+                    if let Some(nonce_id) = verify_knock(
                         &key,
                         &buf[..n],
+                        src.ip(),
                         unix_now(),
                         DEFAULT_TARGET_PORT,
                         started,
                         &mut seen_nonces,
+                        allow_v1,
                     ) {
                         let ip = src.ip();
                         let is_new = !pinholes.contains_key(&ip);
@@ -403,10 +546,15 @@ fn main() -> ExitCode {
             println!("HT-VEIL :: Zero-Surface Single-Packet Authorization Cloaking");
             println!("  ht-veil keygen                  Generate 256-bit secret key (~/.config/ht-veil/veil.key)");
             let me = env::current_exe().map_or("ht-veil".into(), |p| p.display().to_string());
-            println!("  ht-veil guard [udp-port]        Cloak TCP/22 behind silent UDP SPA airlock, until it ends");
+            println!("  ht-veil guard [udp-port] [--allow-v1-compat]");
+            println!("                                  Cloak TCP/22 behind silent UDP SPA airlock, until it ends;");
+            println!("                                  v2 knocks only, unless --allow-v1-compat also takes 48B v1 ones");
             println!("  ht-veil uncloak                 Remove the firewall rules, if a guard was killed");
+            println!("  ht-veil knock <host> [udp-port] [--from <ip>] [--subnet]");
+            println!("                                  Send one 76B v2 knock to open a 20s airlock, valid from");
+            println!("                                  this address (--from: the public one behind NAT), or");
             println!(
-                "  ht-veil knock <host> [udp-port] Send one 48B SPA pulse to open 20s airlock"
+                "                                  with --subnet from its /24 (IPv4) or /64 (IPv6)"
             );
             println!("guard and uncloak need root: sudo {me} guard");
             ExitCode::SUCCESS
@@ -483,6 +631,114 @@ mod tests {
             verify_spa_packet(&other, &good, 1_700_000_000, 22, 0, &mut HashMap::new()).is_none()
         );
         assert!(SecretKey::from_hex(&"é".repeat(32)).is_err());
+    }
+
+    const OWNER: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 42));
+
+    fn v2(key: &SecretKey, ts: u64, nonce: [u8; 16], port: u16) -> [u8; wire_v2::PACKET_LEN] {
+        KnockPacketV2::new(OWNER, true, port, ts, nonce).encode_signed(|m| hmac_sha256(&key.0, m))
+    }
+
+    #[test]
+    fn v2_knock_verifies_with_the_real_hmac_and_rejects_replay() {
+        let key = SecretKey([0x42; 32]);
+        let pkt = v2(&key, 1_700_000_000, [5; 16], 22);
+        let mut seen = HashMap::new();
+        let check =
+            |seen: &mut _| verify_knock(&key, &pkt, OWNER, 1_700_000_002, 22, 0, seen, false);
+        assert_eq!(check(&mut seen), Some(u128::from_be_bytes([5; 16])));
+        assert_eq!(check(&mut seen), None);
+    }
+
+    #[test]
+    fn v2_knock_is_refused_for_another_key_port_sender_or_older_guard() {
+        let key = SecretKey([0x42; 32]);
+        let pkt = v2(&key, 1_700_000_000, [6; 16], 22);
+        let thief = IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, 9));
+        let check = |key: &SecretKey, peer, port, started| {
+            verify_knock(
+                key,
+                &pkt,
+                peer,
+                1_700_000_000,
+                port,
+                started,
+                &mut HashMap::new(),
+                false,
+            )
+        };
+        assert!(check(&key, OWNER, 22, 0).is_some());
+        assert!(check(&SecretKey([0x43; 32]), OWNER, 22, 0).is_none());
+        assert!(check(&key, OWNER, 2222, 0).is_none());
+        assert!(check(&key, thief, 22, 0).is_none());
+        assert!(check(&key, OWNER, 22, 1_700_000_001).is_none());
+        let mut tampered = pkt;
+        tampered[44] ^= 1;
+        assert!(verify_knock(
+            &key,
+            &tampered,
+            OWNER,
+            1_700_000_000,
+            22,
+            0,
+            &mut HashMap::new(),
+            false
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn v1_knocks_need_allow_v1_compat() {
+        let key = SecretKey([0x42; 32]);
+        let pkt = build_spa_packet(&key, 1_700_000_000, [8; 16], 22);
+        let check = |allow| {
+            verify_knock(
+                &key,
+                &pkt,
+                OWNER,
+                1_700_000_000,
+                22,
+                0,
+                &mut HashMap::new(),
+                allow,
+            )
+        };
+        assert!(check(false).is_none());
+        assert!(check(true).is_some());
+    }
+
+    #[test]
+    fn a_nonce_used_by_one_version_cannot_be_used_by_the_other() {
+        let key = SecretKey([0x42; 32]);
+        let nonce = 77u128;
+        let mut seen = HashMap::new();
+        let first = v2(&key, 1_700_000_000, nonce.to_be_bytes(), 22);
+        assert!(verify_knock(&key, &first, OWNER, 1_700_000_000, 22, 0, &mut seen, true).is_some());
+        let second = build_spa_packet(&key, 1_700_000_000, nonce.to_le_bytes(), 22);
+        assert!(
+            verify_knock(&key, &second, OWNER, 1_700_000_000, 22, 0, &mut seen, true).is_none()
+        );
+    }
+
+    #[test]
+    fn options_are_read_and_unknown_ones_refused() {
+        let words = |w: &[&str]| w.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let o = parse_opts(
+            &words(&["host", "--from", "192.0.2.7", "--subnet", "9"]),
+            &["--from", "--subnet"],
+        )
+        .unwrap();
+        assert_eq!(o.rest, ["host", "9"]);
+        assert_eq!(o.from, Some("192.0.2.7".parse().unwrap()));
+        assert!(o.subnet && !o.allow_v1_compat);
+        assert!(
+            parse_opts(&words(&["--allow-v1-compat"]), &["--allow-v1-compat"])
+                .unwrap()
+                .allow_v1_compat
+        );
+        assert!(parse_opts(&words(&["--allow-v1-compat"]), &["--from"]).is_err());
+        assert!(parse_opts(&words(&["--from"]), &["--from"]).is_err());
+        assert!(parse_opts(&words(&["--from", "nope"]), &["--from"]).is_err());
     }
 
     #[test]

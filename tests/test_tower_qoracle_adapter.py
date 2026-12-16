@@ -1,9 +1,23 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
+import sys
 import tempfile
 import unittest
+
+# llm_kernel is not part of this repository. Where it is missing (CI, other machines) the
+# whole module is skipped and says why, instead of failing to collect.
+_KERNEL_ROOT = os.environ.get("LLM_KERNEL_ROOT", str(Path.home()))
+if _KERNEL_ROOT not in sys.path:
+    sys.path.insert(0, _KERNEL_ROOT)
+try:
+    import llm_kernel  # noqa: F401
+except ImportError as missing:
+    raise unittest.SkipTest(
+        f"llm_kernel not found under {_KERNEL_ROOT} (set LLM_KERNEL_ROOT): {missing}"
+    ) from missing
 
 from llm_kernel.contracts import (
     DecisionCode,

@@ -13,7 +13,7 @@ struct EngineState {
 fn fetch_disk_sectors(device_name: &str) -> u64 {
     if let Ok(file) = File::open("/proc/diskstats") {
         let reader = BufReader::new(file);
-        for line in reader.lines().flatten() {
+        for line in reader.lines().map_while(Result::ok) {
             let parts: Vec<&str> = line.split_whitespace().collect();
             if parts.len() > 7 && parts[2] == device_name {
                 if let Ok(sectors) = parts[9].parse::<u64>() {
@@ -31,11 +31,7 @@ fn spawn_telemetry_worker(state: Arc<EngineState>, target_device: String) {
         loop {
             std::thread::sleep(Duration::from_millis(100));
             let current_bytes = fetch_disk_sectors(&target_device);
-            let delta = if current_bytes >= last_bytes {
-                current_bytes - last_bytes
-            } else {
-                0
-            };
+            let delta = current_bytes.saturating_sub(last_bytes);
             state.bytes_written.store(delta, Ordering::Relaxed);
             last_bytes = current_bytes;
         }

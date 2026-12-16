@@ -1,6 +1,7 @@
 use std::fmt::{self, Write as FmtWrite};
 use std::fs::File;
-use std::io::Read;
+use std::future::Future;
+use std::io::{self, Read};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -103,6 +104,12 @@ const MAX_REQUEST_BYTES: usize = 8 * 1024;
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Each open stream holds a connection, so there is a limit.
 const MAX_STREAMS: usize = 32;
+/// Most connections served at once, streams included. Further clients wait in the kernel's accept
+/// queue and hold no descriptor here, so clients alone can never use up the process's descriptors
+/// (often 1024). A client that stalls keeps its place for at most CLIENT_TIMEOUT.
+const MAX_CONNECTIONS: usize = 128;
+/// After a failed accept, usually for want of descriptors: wait instead of spinning or stopping.
+const ACCEPT_RETRY: Duration = Duration::from_millis(100);
 /// Streams skip snapshots that arrive faster than this; the newest one is always sent.
 const STREAM_INTERVAL: Duration = Duration::from_millis(100);
 const STREAM_KEEPALIVE: Duration = Duration::from_secs(10);
@@ -120,20 +127,48 @@ pub async fn run_http_server(
 ) -> std::io::Result<()> {
     let listener = TcpListener::bind(bind_addr).await?;
     println!("[+] Telemetry HTTP/JSON endpoint listening on http://{}", bind_addr);
-    serve(listener, shared_counter, topology).await
+    serve(listener, shared_counter, topology, MAX_CONNECTIONS).await;
+    Ok(())
 }
 
+/// Where connections come from: the listener, or in tests one that fails on purpose.
+trait Connections {
+    fn next(&self) -> impl Future<Output = io::Result<TcpStream>>;
+}
+
+impl Connections for TcpListener {
+    async fn next(&self) -> io::Result<TcpStream> {
+        self.accept().await.map(|(socket, _)| socket)
+    }
+}
+
+/// Runs until the process ends. Nothing a client does, and no failed accept, stops it: the daemon
+/// runs beside it in one `select!`, so its end would be the end of the whole process.
 async fn serve(
-    listener: TcpListener,
+    listener: impl Connections,
     counter: Arc<AtomicU64>,
     topology: watch::Receiver<TopologyView>,
-) -> std::io::Result<()> {
+    max_connections: usize,
+) {
     let context = Arc::new(Context { counter, topology, streams: Semaphore::new(MAX_STREAMS) });
+    let places = Arc::new(Semaphore::new(max_connections));
     loop {
-        let (socket, _) = listener.accept().await?;
-        let context = context.clone();
-        // A client that stalls or hangs up only ends its own task.
-        tokio::spawn(async move { drop(answer(socket, &context).await) });
+        // A place first: while all are taken, new clients wait in the kernel's queue.
+        let Ok(place) = places.clone().acquire_owned().await else { return };
+        match listener.next().await {
+            Ok(socket) => {
+                let context = context.clone();
+                // A client that stalls or hangs up only ends its own task.
+                tokio::spawn(async move {
+                    drop(answer(socket, &context).await);
+                    drop(place);
+                });
+            }
+            Err(e) => {
+                eprintln!("[WARN] telemetry accept failed, retrying: {}", e);
+                sleep(ACCEPT_RETRY).await;
+            }
+        }
     }
 }
 
@@ -293,8 +328,60 @@ mod tests {
         let (sender, receiver) = watch::channel(view);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        tokio::spawn(serve(listener, Arc::new(AtomicU64::new(7)), receiver));
+        tokio::spawn(serve(listener, Arc::new(AtomicU64::new(7)), receiver, MAX_CONNECTIONS));
         (address, sender)
+    }
+
+    /// Fails the way a process out of descriptors does, a few times, then accepts normally.
+    struct FailingFirst {
+        listener: TcpListener,
+        failures_left: AtomicU64,
+    }
+
+    impl Connections for FailingFirst {
+        async fn next(&self) -> io::Result<TcpStream> {
+            let left = self.failures_left.load(Ordering::Relaxed);
+            if left > 0 {
+                self.failures_left.store(left - 1, Ordering::Relaxed);
+                return Err(io::Error::from_raw_os_error(libc::EMFILE));
+            }
+            self.listener.next().await
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_accepts_do_not_stop_the_server() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let failing = FailingFirst { listener, failures_left: AtomicU64::new(3) };
+        let (_sender, receiver) = watch::channel(view_of(sample(5), 1));
+        let server = tokio::spawn(serve(failing, Arc::new(AtomicU64::new(0)), receiver, MAX_CONNECTIONS));
+        let (head, _) = ask(address, "GET /health").await;
+        assert!(head.starts_with("HTTP/1.1 200 OK"), "{head}");
+        assert!(!server.is_finished());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn clients_beyond_the_cap_wait_for_a_free_place() {
+        let (_sender, receiver) = watch::channel(view_of(sample(5), 1));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(serve(listener, Arc::new(AtomicU64::new(0)), receiver, 2));
+        let idle = [TcpStream::connect(address).await.unwrap(), TcpStream::connect(address).await.unwrap()];
+        sleep(Duration::from_millis(100)).await;
+
+        let mut third = TcpStream::connect(address).await.unwrap();
+        third.write_all(b"GET /health HTTP/1.1\r\n\r\n").await.unwrap();
+        let mut byte = [0u8; 1];
+        assert!(timeout(Duration::from_millis(500), third.read(&mut byte)).await.is_err(), "answered beyond the cap");
+
+        // One idle client leaves; its place goes to the one that waited.
+        let [leaving, _staying] = idle;
+        drop(leaving);
+        let mut reply = String::new();
+        timeout(Duration::from_secs(5), third.read_to_string(&mut reply)).await.unwrap().unwrap();
+        assert!(reply.starts_with("HTTP/1.1 200 OK"), "{reply}");
     }
 
     async fn ask(address: SocketAddr, line: &str) -> (String, String) {
