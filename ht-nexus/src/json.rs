@@ -195,7 +195,11 @@ impl Parser<'_> {
         }
         // Only ASCII digits and signs were consumed, so this is valid UTF-8.
         let text = std::str::from_utf8(&self.s[start..self.i]).unwrap_or("x");
-        text.parse::<f64>().map(Value::Number).or_else(|_| self.err("bad number"))
+        let n = text.parse::<f64>().or_else(|_| self.err("bad number"))?;
+        if !n.is_finite() {
+            return self.err("number out of range");
+        }
+        Ok(Value::Number(n))
     }
 
     fn digits(&mut self) {
@@ -208,7 +212,10 @@ impl Parser<'_> {
         let Some(chunk) = self.s.get(self.i..self.i + 4) else {
             return self.err("short \\u escape");
         };
-        let text = std::str::from_utf8(chunk).map_err(|_| "bad \\u escape".to_string())?;
+        if !chunk.iter().all(u8::is_ascii_hexdigit) {
+            return self.err("bad \\u escape");
+        }
+        let text = std::str::from_utf8(chunk).or_else(|_| self.err("bad \\u escape"))?;
         let v = u32::from_str_radix(text, 16).or_else(|_| self.err("bad \\u escape"))?;
         self.i += 4;
         Ok(v)
@@ -365,5 +372,12 @@ mod tests {
         assert_eq!(number(0.0), "0");
         assert_eq!(number(f64::NAN), "null");
         assert_eq!(number(f64::INFINITY), "null");
+    }
+
+    #[test]
+    fn rejects_signed_hex_escape_and_infinite_float() {
+        assert!(parse(r#""\u+041""#).is_err());
+        assert!(parse("1e400").is_err());
+        assert!(parse("-1e400").is_err());
     }
 }
