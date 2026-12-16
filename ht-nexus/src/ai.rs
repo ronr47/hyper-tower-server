@@ -570,6 +570,21 @@ impl Health {
     }
 }
 
+/// True for the reply llama-server gives on every path until its model is ready
+/// (tools/server/server-http.cpp, middleware_server_state):
+/// `503 {"error":{"message":"Loading model","type":"unavailable_error","code":503}}`.
+/// `/props` gets the same reply then, so it cannot tell a loading server from another program.
+/// Older builds leave out `type`; when it is there, it has to be `unavailable_error`.
+fn is_llama_loading(status: u16, body: &str) -> bool {
+    if status != 503 {
+        return false;
+    }
+    let Ok(v) = json::parse(body) else { return false };
+    let Some(e) = v.get("error") else { return false };
+    let type_fits = e.get("type").is_none_or(|t| t.as_str() == Some("unavailable_error"));
+    type_fits && e.get("message").and_then(Value::as_str) == Some("Loading model")
+}
+
 pub fn check_health(cfg: &AiConfig) -> Result<Health, AiError> {
     let addr = cfg.addr()?;
     let t = cfg.timeout.min(Duration::from_secs(10));
@@ -584,6 +599,12 @@ pub fn check_health(cfg: &AiConfig) -> Result<Health, AiError> {
                 }
             };
             h.reachable = true;
+            if is_llama_loading(health.status, &health.body) {
+                // Model and GPU are only known once loading is done.
+                h.server = "llama.cpp".into();
+                h.problems.push("llama-server is still loading the model".into());
+                return Ok(h);
+            }
             let props = json_reply(addr, "GET", "/props", None, t).ok();
             let is_llama = props.as_ref().is_some_and(|p| p.get("default_generation_settings").is_some() || p.get("model_path").is_some());
             if !is_llama {
@@ -594,6 +615,7 @@ pub fn check_health(cfg: &AiConfig) -> Result<Health, AiError> {
             h.server = "llama.cpp".into();
             match (health.status, json::parse(&health.body).ok().and_then(|v| v.get("status")?.as_str().map(String::from))) {
                 (200, Some(s)) if s == "ok" => {}
+                // Builds whose /props answers while /health still says 503.
                 (503, _) => h.problems.push("llama-server is still loading the model".into()),
                 (code, s) => h.problems.push(format!("/health returned HTTP {code} ({})", s.unwrap_or_default())),
             }
@@ -961,6 +983,61 @@ mod tests {
 
     fn code(e: &AiError) -> ExitCode {
         e.exit_code()
+    }
+
+    const LOADING: &str = r#"{"error":{"message":"Loading model","type":"unavailable_error","code":503}}"#;
+
+    /// Answers every request with `status` and `body`, as a server on this machine would.
+    fn fake_server(status: u16, body: &'static str) -> SocketAddr {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let reply = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        addr
+    }
+
+    fn doctor_at(addr: SocketAddr) -> Health {
+        let (_, cfg) = parse(&["--host", &addr.to_string(), "doctor"]).unwrap();
+        check_health(&cfg).unwrap()
+    }
+
+    #[test]
+    fn loading_reply_is_recognised_exactly() {
+        assert!(is_llama_loading(503, LOADING));
+        assert!(is_llama_loading(503, r#"{"error":{"code":503,"message":"Loading model"}}"#));
+        assert!(!is_llama_loading(503, r#"{"error":{"message":"Loading model","type":"server_error"}}"#));
+        // The same body with another status, other 503s and other unavailable_errors are not it.
+        assert!(!is_llama_loading(200, LOADING));
+        assert!(!is_llama_loading(503, r#"{"error":{"message":"no slot available","type":"unavailable_error","code":503}}"#));
+        assert!(!is_llama_loading(503, r#"{"error":"Loading model"}"#));
+        assert!(!is_llama_loading(503, "Service Unavailable"));
+        assert!(!is_llama_loading(503, ""));
+    }
+
+    #[test]
+    fn doctor_reports_a_loading_llama_server_as_llama_cpp() {
+        let h = doctor_at(fake_server(503, LOADING));
+        assert!(h.reachable);
+        assert_eq!(h.server, "llama.cpp");
+        assert_eq!(h.problems, ["llama-server is still loading the model"]);
+        assert!(!h.healthy());
+    }
+
+    #[test]
+    fn doctor_reports_another_program_that_answers_503() {
+        let h = doctor_at(fake_server(503, "Service Unavailable"));
+        assert!(h.reachable);
+        assert_eq!(h.server, "unknown");
+        assert!(h.problems.iter().any(|p| p.contains("another program owns this port")), "{:?}", h.problems);
     }
 
     #[test]
