@@ -1,5 +1,3 @@
-use std::fs::File;
-use std::io::{BufRead, BufReader};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -10,19 +8,23 @@ struct EngineState {
     bytes_written: AtomicU64,
 }
 
-fn fetch_disk_sectors(device_name: &str) -> u64 {
-    if let Ok(file) = File::open("/proc/diskstats") {
-        let reader = BufReader::new(file);
-        for line in reader.lines().map_while(Result::ok) {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() > 7 && parts[2] == device_name {
-                if let Ok(sectors) = parts[9].parse::<u64>() {
-                    return sectors * 512;
-                }
+/// Bytes written by `device_name` since boot, from the text of /proc/diskstats.
+fn parse_written_bytes(diskstats: &str, device_name: &str) -> u64 {
+    for line in diskstats.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() > 7 && parts[2] == device_name {
+            if let Ok(sectors) = parts[9].parse::<u64>() {
+                return sectors * 512;
             }
         }
     }
     0
+}
+
+fn fetch_disk_sectors(device_name: &str) -> u64 {
+    std::fs::read_to_string("/proc/diskstats")
+        .map(|stats| parse_written_bytes(&stats, device_name))
+        .unwrap_or(0)
 }
 
 fn spawn_telemetry_worker(state: Arc<EngineState>, target_device: String) {
