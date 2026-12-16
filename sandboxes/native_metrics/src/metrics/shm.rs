@@ -45,7 +45,7 @@ fn copy_shm_name_stack(name: &str) -> io::Result<[u8; 128]> {
 
 impl VortexShmReader {
     pub fn open(name: &str, stride: usize) -> io::Result<Self> {
-        if stride < mem::size_of::<NetworkMetricFrame>() || stride % mem::align_of::<AtomicU64>() != 0 {
+        if stride < mem::size_of::<NetworkMetricFrame>() || !stride.is_multiple_of(mem::align_of::<AtomicU64>()) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "stride smaller than NetworkMetricFrame or misaligned",
