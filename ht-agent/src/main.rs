@@ -131,6 +131,64 @@ fn load_wal(path: &Path) -> io::Result<Vec<WalEntry>> {
     Ok(entries)
 }
 
+fn is_restorable_shadow_ref(shadow_ref: &str) -> bool {
+    let trimmed = shadow_ref.trim();
+    !trimmed.is_empty()
+        && trimmed != "none"
+        && trimmed != "clean-tree"
+        && trimmed != "no-git"
+        && trimmed.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn restore_git_shadow_snapshot(shadow_ref: &str) -> Result<String, String> {
+    if !is_restorable_shadow_ref(shadow_ref) {
+        return Err(format!("no restorable git shadow snapshot ('{shadow_ref}')"));
+    }
+
+    let verify = Command::new("git")
+        .args(["rev-parse", "--verify", &format!("{shadow_ref}^{{commit}}")])
+        .output()
+        .map_err(|e| format!("failed to verify shadow ref: {e}"))?;
+    if !verify.status.success() {
+        return Err(format!("shadow commit '{shadow_ref}' not found in git object store"));
+    }
+
+    let pre_undo = create_git_shadow_snapshot();
+
+    let checkout = Command::new("git")
+        .args(["checkout", shadow_ref, "--", "."])
+        .output()
+        .map_err(|e| format!("failed to run git checkout: {e}"))?;
+    if !checkout.status.success() {
+        let stderr = String::from_utf8_lossy(&checkout.stderr);
+        return Err(format!("git checkout failed: {}", stderr.trim()));
+    }
+
+    Ok(pre_undo)
+}
+
+fn rotate_wal_archive(wal_path: &Path) -> Result<Option<PathBuf>, String> {
+    if !wal_path.exists() {
+        return Ok(None);
+    }
+
+    let parent = wal_path.parent().unwrap_or_else(|| Path::new(".ht-agent"));
+    let archive_dir = parent.join("archive");
+    fs::create_dir_all(&archive_dir)
+        .map_err(|e| format!("failed creating WAL archive dir: {e}"))?;
+
+    let archived_name = format!("session-{}.wal", now_secs());
+    let mut archived_path = archive_dir.join(&archived_name);
+    if archived_path.exists() {
+        archived_path = archive_dir.join(format!("session-{}-{}.wal", now_secs(), std::process::id()));
+    }
+
+    fs::rename(wal_path, &archived_path)
+        .map_err(|e| format!("failed rotating WAL to {}: {}", archived_path.display(), e))?;
+
+    Ok(Some(archived_path))
+}
+
 fn create_git_shadow_snapshot() -> String {
     match Command::new("git").args(["stash", "create"]).output() {
         Ok(out) if out.status.success() => {
@@ -934,26 +992,68 @@ fn run_repl(cfg: &mut AgentConfig, history: &mut Vec<WalEntry>, telem: &mut Tele
             "/exit" | "/quit" => break,
             "/help" => {
                 eprintln!("  /status  — print active provider, failover chain, and telemetry");
-                eprintln!("  /reset   — archive and clear .ht-agent/session.wal and in-memory history");
+                eprintln!("  /undo    — restore working tree from telem.last_shadow_ref");
+                eprintln!("  /reset   — archive and rotate .ht-agent/session.wal and clear history");
                 eprintln!("  /help    — show this command list");
                 eprintln!("  /exit    — leave the REPL");
             }
             "/status" => {
                 let chain: Vec<&str> = cfg.providers.iter().map(|p| p.name.as_str()).collect();
                 eprintln!(
-                    "  active={} ({}) chain=[{}] turns={} tools={} retries={} failovers={}",
+                    "  active={} ({}) chain=[{}] turns={} tools={} retries={} failovers={} shadow={}",
                     cfg.active().name,
                     cfg.active().model,
                     chain.join(" -> "),
                     telem.turns,
                     telem.tool_calls,
                     telem.api_retries,
-                    telem.failovers
+                    telem.failovers,
+                    if telem.last_shadow_ref.is_empty() {
+                        "none"
+                    } else {
+                        &telem.last_shadow_ref
+                    }
                 );
             }
+            "/undo" => {
+                let target_shadow = telem.last_shadow_ref.clone();
+                if !confirm_action(cfg, &format!("undo using shadow snapshot '{target_shadow}'")) {
+                    eprintln!("  /undo cancelled.");
+                    continue;
+                }
+                match restore_git_shadow_snapshot(&target_shadow) {
+                    Ok(pre_undo_ref) => {
+                        let note = format!(
+                            "[REPL /undo] restored from shadow {target_shadow} (pre-undo snapshot={pre_undo_ref})"
+                        );
+                        let _ = append_wal(&cfg.wal_path, "user", &note);
+                        history.push(WalEntry {
+                            ts: now_secs(),
+                            role: "user".to_string(),
+                            content: note,
+                        });
+                        telem.last_shadow_ref = pre_undo_ref;
+                        telem.status = "RESTORED";
+                        render_hud(cfg, telem);
+                        eprintln!("  restored snapshot {target_shadow}");
+                    }
+                    Err(err) => {
+                        eprintln!("  /undo failed: {err}");
+                    }
+                }
+            }
             "/reset" => {
-                if cfg.wal_path.exists() {
-                    let _ = fs::remove_file(&cfg.wal_path);
+                match rotate_wal_archive(&cfg.wal_path) {
+                    Ok(Some(archived)) => {
+                        eprintln!("  WAL archived to {}", archived.display());
+                    }
+                    Ok(None) => {
+                        eprintln!("  no active WAL file to archive.");
+                    }
+                    Err(err) => {
+                        eprintln!("  /reset failed: {err}");
+                        continue;
+                    }
                 }
                 history.clear();
                 telem.turns = 0;
@@ -961,7 +1061,7 @@ fn run_repl(cfg: &mut AgentConfig, history: &mut Vec<WalEntry>, telem: &mut Tele
                 telem.failovers = 0;
                 telem.tool_calls = 0;
                 telem.status = "READY";
-                eprintln!("  WAL cleared.");
+                render_hud(cfg, telem);
             }
             _ => match run_agent_turn(cfg, history, telem, trimmed.to_string()) {
                 Ok(reply) => println!("{reply}"),
@@ -1071,5 +1171,30 @@ mod tests {
         let before = "alpha\nbeta\n";
         let diff = "@@ -1,2 +1,2 @@\n alpha\n-wrong_line\n+BETA\n";
         assert!(apply_unified_diff(before, diff).is_err());
+    }
+    #[test]
+    fn validates_shadow_ref_and_rotates_wal() {
+        assert!(!is_restorable_shadow_ref(""));
+        assert!(!is_restorable_shadow_ref("clean-tree"));
+        assert!(!is_restorable_shadow_ref("no-git"));
+        assert!(!is_restorable_shadow_ref("not_hex_1234"));
+        assert!(is_restorable_shadow_ref("a59cb7c4d231"));
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "ht_agent_wal_rot_{}_{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let wal_file = tmp_dir.join("session.wal");
+        append_wal(&wal_file, "user", "hello").expect("append wal");
+        assert!(wal_file.exists());
+
+        let rotated = rotate_wal_archive(&wal_file)
+            .expect("rotate wal")
+            .expect("archived path");
+        assert!(!wal_file.exists());
+        assert!(rotated.exists());
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }
