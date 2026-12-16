@@ -11,3 +11,7 @@ strip = true
 
 # Built on its own, like det-topo-evo, and not as part of the workspace above it.
 [workspace]
+
+[lib]
+name = "polyglot_header"
+path = "../src/polyglot_header.rs"
