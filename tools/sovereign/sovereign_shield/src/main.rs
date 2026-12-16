@@ -1,7 +1,7 @@
 use std::env;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::io::{Read, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -19,6 +19,14 @@ fn decode_sig(enc: &[u8]) -> Vec<u8> {
     enc.iter().map(|b| b ^ XOR_KEY).collect()
 }
 
+fn fnv1a(h: u64, bytes: &[u8]) -> u64 {
+    bytes
+        .iter()
+        .fold(h, |h, &b| (h ^ b as u64).wrapping_mul(1099511628211))
+}
+
+const FNV_OFFSET: u64 = 14695981039346656037;
+
 fn fnv1a_file(path: &Path) -> Option<(u64, u64, u32)> {
     let meta = fs::metadata(path).ok()?;
     if !meta.is_file() {
@@ -27,22 +35,40 @@ fn fnv1a_file(path: &Path) -> Option<(u64, u64, u32)> {
     let mode = meta.permissions().mode() & 0o7777;
     let size = meta.len();
     let mut f = File::open(path).ok()?;
-    let mut h: u64 = 14695981039346656037;
+    let mut h = FNV_OFFSET;
     let mut buf = [0u8; 65536];
     loop {
         let n = f.read(&mut buf).ok()?;
         if n == 0 {
             break;
         }
-        for &b in &buf[..n] {
-            h ^= b as u64;
-            h = h.wrapping_mul(1099511628211);
-        }
+        h = fnv1a(h, &buf[..n]);
     }
     Some((h, size, mode))
 }
 
-fn collect_seal(dir: &Path, out: &mut File, count: &mut usize, warnings: &mut usize) {
+/// Hash, size and mode of what is at `path` itself. A symlink is never followed: its target
+/// is what gets sealed, so a loop cannot repeat the tree and a link cannot lead out of it,
+/// while pointing it somewhere else is still drift. Mode 0 marks a symlink.
+fn fingerprint(path: &Path) -> Option<(u64, u64, u32)> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() {
+        let target = fs::read_link(path).ok()?;
+        let bytes = target.as_os_str().as_encoded_bytes();
+        return Some((fnv1a(fnv1a(FNV_OFFSET, b"symlink:"), bytes), bytes.len() as u64, 0));
+    }
+    if meta.is_file() {
+        fnv1a_file(path)
+    } else {
+        None
+    }
+}
+
+/// The roots that are sealed, relative to the folder the tool runs in.
+const SEAL_ROOTS: [&str; 2] = ["bin", "tools/sovereign"];
+
+/// Every artifact under `dir` in sorted order, as seal lines. Hidden names and target/ are left out.
+fn collect_seal(dir: &Path, lines: &mut Vec<String>, warnings: &mut usize) {
     let Ok(entries) = fs::read_dir(dir) else { return };
     let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
     paths.sort();
@@ -52,58 +78,94 @@ fn collect_seal(dir: &Path, out: &mut File, count: &mut usize, warnings: &mut us
         if name.starts_with('.') || name == "target" {
             continue;
         }
-        if path.is_dir() {
-            collect_seal(&path, out, count, warnings);
-        } else if let Some((hash, size, mode)) = fnv1a_file(&path) {
+        let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+        if meta.is_dir() {
+            collect_seal(&path, lines, warnings);
+        } else if let Some((hash, size, mode)) = fingerprint(&path) {
             if (mode & 0o002) != 0 {
                 eprintln!("[ALERT] World-writable artifact: {} (mode {:04o})", path.display(), mode);
                 *warnings += 1;
             }
-            let _ = writeln!(out, "{:016x} {} {:04o} {}", hash, size, mode, path.display());
-            *count += 1;
+            lines.push(format!("{:016x} {} {:04o} {}", hash, size, mode, path.display()));
         }
     }
 }
 
+fn collect_all(warnings: &mut usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    for root in SEAL_ROOTS {
+        collect_seal(Path::new(root), &mut lines, warnings);
+    }
+    lines
+}
+
+/// Writes the whole seal, private from the start. Any write error fails the seal: a seal that
+/// was cut short would vouch for less than it says.
+fn write_seal(lines: &[String]) -> std::io::Result<()> {
+    let mut out = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(SEAL_FILE)?;
+    let mut text = lines.join("\n");
+    text.push('\n');
+    out.write_all(text.as_bytes())?;
+    out.sync_all()?;
+    // An older seal file may have been created with other permissions.
+    fs::set_permissions(SEAL_FILE, fs::Permissions::from_mode(0o600))
+}
+
 fn cmd_seal() -> ExitCode {
-    let mut out = match OpenOptions::new().create(true).write(true).truncate(true).open(SEAL_FILE) {
-        Ok(f) => f,
-        Err(e) => {
-            eprintln!("[BASTION-RS] Failed to write {}: {}", SEAL_FILE, e);
-            return ExitCode::FAILURE;
-        }
-    };
-    let mut count = 0usize;
     let mut warnings = 0usize;
-
-    collect_seal(Path::new("bin"), &mut out, &mut count, &mut warnings);
-    collect_seal(Path::new("tools/sovereign"), &mut out, &mut count, &mut warnings);
-
-    let _ = fs::set_permissions(SEAL_FILE, fs::Permissions::from_mode(0o600));
-    println!("[BASTION-RS] Sealed {} sovereign artifacts into {} (Warnings: {})", count, SEAL_FILE, warnings);
+    let lines = collect_all(&mut warnings);
+    if let Err(e) = write_seal(&lines) {
+        eprintln!("[BASTION-RS] Failed to write {}: {}", SEAL_FILE, e);
+        return ExitCode::FAILURE;
+    }
+    println!(
+        "[BASTION-RS] Sealed {} sovereign artifacts into {} (Warnings: {})",
+        lines.len(),
+        SEAL_FILE,
+        warnings
+    );
     if warnings > 0 { ExitCode::FAILURE } else { ExitCode::SUCCESS }
 }
 
+/// One seal line: hash, size, mode and path. None if any part is missing or not a number.
+fn parse_seal_line(line: &str) -> Option<(u64, u64, u32, &str)> {
+    let mut parts = line.splitn(4, ' ');
+    let hash = u64::from_str_radix(parts.next()?, 16).ok()?;
+    let size = parts.next()?.parse().ok()?;
+    let mode = u32::from_str_radix(parts.next()?, 8).ok()?;
+    let path = parts.next().filter(|p| !p.is_empty())?;
+    Some((hash, size, mode, path))
+}
+
 fn cmd_verify() -> ExitCode {
-    let Ok(f) = File::open(SEAL_FILE) else {
-        eprintln!("[ALERT] Missing {} — run seal first.", SEAL_FILE);
-        return ExitCode::FAILURE;
+    let text = match fs::read_to_string(SEAL_FILE) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("[ALERT] Cannot read {} ({e}) — run seal first.", SEAL_FILE);
+            return ExitCode::FAILURE;
+        }
     };
     let mut checked = 0usize;
     let mut drift = 0usize;
+    let mut sealed = std::collections::HashSet::new();
 
-    for line in BufReader::new(f).lines().map_while(Result::ok) {
-        let parts: Vec<&str> = line.splitn(4, ' ').collect();
-        if parts.len() != 4 {
+    // Fails closed: an entry that cannot be read is a violation, never skipped.
+    for (n, line) in text.lines().enumerate() {
+        let Some((exp_hash, exp_size, exp_mode, rel)) = parse_seal_line(line) else {
+            eprintln!("[BREACH] Unreadable entry on line {} of {}", n + 1, SEAL_FILE);
+            drift += 1;
             continue;
-        }
+        };
         checked += 1;
-        let exp_hash = u64::from_str_radix(parts[0], 16).unwrap_or(0);
-        let exp_size: u64 = parts[1].parse().unwrap_or(0);
-        let exp_mode = u32::from_str_radix(parts[2], 8).unwrap_or(0);
-        let path = Path::new(parts[3]);
+        sealed.insert(rel.to_string());
+        let path = Path::new(rel);
 
-        match fnv1a_file(path) {
+        match fingerprint(path) {
             None => {
                 eprintln!("[BREACH] Missing sealed artifact: {}", path.display());
                 drift += 1;
@@ -117,6 +179,19 @@ fn cmd_verify() -> ExitCode {
                     drift += 1;
                 }
             }
+        }
+    }
+    if checked == 0 {
+        eprintln!("[BREACH] {} vouches for nothing", SEAL_FILE);
+        drift += 1;
+    }
+    // What is there now but was never sealed, such as a binary dropped into bin/.
+    let mut ignored = 0;
+    for line in collect_all(&mut ignored) {
+        let rel = parse_seal_line(&line).map(|(.., p)| p.to_string()).unwrap_or(line);
+        if !sealed.contains(&rel) {
+            eprintln!("[BREACH] Unsealed artifact: {rel}");
+            drift += 1;
         }
     }
 
