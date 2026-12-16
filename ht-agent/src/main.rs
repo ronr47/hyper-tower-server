@@ -987,6 +987,36 @@ fn parse_flag_val(args: &[String], flag: &str) -> Option<String> {
 }
 
 fn run_qec_sim_cli(args: &[String]) {
+    if let Some(flight_path) = parse_flag_val(args, "--qec-flight-out") {
+        let p_err = parse_flag_val(args, "--p-err")
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(0.025)
+            .clamp(0.0, 0.5);
+        let w = parse_flag_val(args, "--workers")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(2)
+            .max(1);
+        let cap = parse_flag_val(args, "--osd-cap-us")
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(1.40)
+            .max(0.01);
+        let b = bp_osd_timing::QecTimingBudget {
+            cycle_us: 1.0,
+            bp_latency_us: 0.35,
+            osd_cap_us: cap,
+            confidence_threshold: 0.85,
+            workers: w,
+            max_queue_depth: 16,
+        };
+        match bp_osd_timing::emit_flight_jsonl(Path::new(&flight_path), b, 1_000, p_err, 0x42) {
+            Ok(crc) => println!("QEC_FLIGHT_EMIT // path={flight_path} workers={w} p_err={p_err:.4} crc32=0x{crc:08x}"),
+            Err(e) => {
+                eprintln!("qec flight stream error: {e}");
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
     if args.iter().any(|a| a == "--qec-sweep") {
         let w = parse_flag_val(args, "--workers")
             .and_then(|v| v.parse::<usize>().ok())
@@ -1052,7 +1082,7 @@ fn run_qec_sim_cli(args: &[String]) {
 
 fn main() {
     let cli_args: Vec<String> = env::args().collect();
-    if cli_args.iter().any(|a| a == "--qec-sim" || a == "--qec-sweep") {
+    if cli_args.iter().any(|a| a == "--qec-sim" || a == "--qec-sweep" || a == "--qec-flight-out") {
         run_qec_sim_cli(&cli_args);
         return;
     }

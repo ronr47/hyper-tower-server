@@ -130,6 +130,59 @@ pub fn run_sweep_table(base_budget: QecTimingBudget, rounds: usize, seed: u64) {
     }
 }
 
+
+
+fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+/// Appends a deterministic, CRC32-tagged QEC backlog record to `out_path`.
+pub fn emit_flight_jsonl(
+    out_path: &std::path::Path,
+    budget: QecTimingBudget,
+    rounds: usize,
+    physical_error_rate: f64,
+    seed: u64,
+) -> std::io::Result<u32> {
+    use std::fs::OpenOptions;
+    use std::io::Write;
+
+    let s = simulate_bp_osd_timing(budget, rounds, physical_error_rate, seed);
+    let body = format!(
+        "{{\"subsystem\":\"ht-agent\",\"kind\":\"qec_backlog\",\"rounds\":{},\"workers\":{},\"p_err\":{:.4},\"arrival_mhz\":{:.3},\"service_mhz\":{:.3},\"util\":{:.3},\"osd_rate\":{:.3},\"max_q\":{},\"misses\":{},\"unstable\":{}}}",
+        s.rounds_simulated,
+        budget.workers,
+        physical_error_rate,
+        s.arrival_rate_mhz,
+        s.service_rate_mhz,
+        s.utilization,
+        s.osd_escalation_rate,
+        s.max_queue_depth_observed,
+        s.deadline_misses,
+        s.backlog_unstable
+    );
+    let crc = crc32_ieee(body.as_bytes());
+    let line = format!("{{\"crc32\":\"0x{crc:08x}\",\"payload\":{body}}}\n");
+
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let mut f = OpenOptions::new().create(true).append(true).open(out_path)?;
+    f.write_all(line.as_bytes())?;
+    f.sync_all()?;
+    Ok(crc)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -163,5 +216,41 @@ mod tests {
         let out = simulate_bp_osd_timing(budget, 500, 0.04, 0x42);
         assert!(out.utilization > 1.0);
         assert!(out.backlog_unstable);
+    }
+
+    #[test]
+    fn worker_scaling_resolves_high_error_backlog() {
+        let base = QecTimingBudget {
+            cycle_us: 1.0,
+            bp_latency_us: 0.35,
+            osd_cap_us: 1.40,
+            confidence_threshold: 0.85,
+            workers: 1,
+            max_queue_depth: 16,
+        };
+        let w1 = simulate_bp_osd_timing(base, 1_000, 0.040, 0x42);
+        let mut two_workers = base;
+        two_workers.workers = 2;
+        let w2 = simulate_bp_osd_timing(two_workers, 1_000, 0.040, 0x42);
+
+        assert!(w1.backlog_unstable);
+        assert!(w1.deadline_misses > 0);
+        assert!(!w2.backlog_unstable);
+        assert_eq!(w2.deadline_misses, 0);
+        assert_eq!(w2.max_queue_depth_observed, 0);
+        assert!(w2.utilization < w1.utilization);
+    }
+
+    #[test]
+    fn sweep_table_runs_without_panic() {
+        let budget = QecTimingBudget {
+            cycle_us: 1.0,
+            bp_latency_us: 0.35,
+            osd_cap_us: 1.40,
+            confidence_threshold: 0.85,
+            workers: 2,
+            max_queue_depth: 16,
+        };
+        run_sweep_table(budget, 200, 0x42);
     }
 }
