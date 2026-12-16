@@ -164,3 +164,147 @@ fn format_plain_log(buf: &mut String, s: &SystemSnapshot) {
         );
     }
 }
+
+/// Builds a `SystemSnapshot` from a pre-loaded `FlightSummary` and slice of `FlightRecord`s.
+/// Keep `records` ordered by `seq` ascending so the newest event per subsystem wins.
+pub fn snapshot_from_flight_records(
+    host: &'static str,
+    arch: &'static str,
+    uptime_secs: u64,
+    rss_kib: u64,
+    tick_ms: u64,
+    summary_published: u64,
+    summary_drops: u64,
+    events: &[(u8, u32, bool, &'static str)], // (subsys_code, latency_us, ok, note)
+) -> SystemSnapshot {
+    let mut rows = [
+        SubsystemRow {
+            name: "ht-veil",
+            state: SubsystemState::Online,
+            latency_us: 0,
+            queue_depth: 0,
+            queue_cap: 128,
+            invariant_note: "v2 ip-bound knocks",
+        },
+        SubsystemRow {
+            name: "native_metrics",
+            state: SubsystemState::Online,
+            latency_us: 0,
+            queue_depth: 0,
+            queue_cap: 128,
+            invariant_note: "bounded accept loop",
+        },
+        SubsystemRow {
+            name: "ht-agent",
+            state: SubsystemState::Online,
+            latency_us: 0,
+            queue_depth: 0,
+            queue_cap: 64,
+            invariant_note: "wal + shadow snap",
+        },
+        SubsystemRow {
+            name: "ht-ops",
+            state: SubsystemState::Online,
+            latency_us: 0,
+            queue_depth: 0,
+            queue_cap: 64,
+            invariant_note: "execstoppost uncloak",
+        },
+    ];
+
+    for &(code, latency_us, ok, note) in events {
+        let idx = match code {
+            1 => 0, // SubsystemId::Veil
+            2 => 1, // SubsystemId::Metrics
+            3 => 2, // SubsystemId::Agent
+            4 => 3, // SubsystemId::Ops
+            _ => continue,
+        };
+        rows[idx].latency_us = latency_us;
+        rows[idx].state = if ok {
+            SubsystemState::Online
+        } else {
+            SubsystemState::Fault
+        };
+        rows[idx].invariant_note = note;
+    }
+
+    SystemSnapshot {
+        host,
+        arch,
+        uptime_secs,
+        rows,
+        ring_seq: summary_published,
+        ring_drops: summary_drops,
+        rss_kib,
+        tick_ms,
+    }
+}
+
+#[cfg(feature = "ht-flight")]
+pub fn load_hud_snapshot_from_flight<P: AsRef<std::path::Path>>(
+    path: P,
+    host: &'static str,
+    arch: &'static str,
+    uptime_secs: u64,
+    rss_kib: u64,
+    tick_ms: u64,
+) -> std::io::Result<SystemSnapshot> {
+    let (summary, records): (ht_flight::FlightSummary, Vec<ht_flight::FlightRecord>) =
+        ht_flight::read_flight_log(path)?;
+    let mapped: Vec<(u8, u32, bool, &'static str)> = records
+        .iter()
+        .map(|r| {
+            let ok = r.crc_valid && r.kind != ht_flight::EventKind::Fault;
+            let note = match r.kind {
+                ht_flight::EventKind::KnockEvent => "v2 knock event",
+                ht_flight::EventKind::MetricSample => "metric sample",
+                ht_flight::EventKind::WalEvent => "wal fsync event",
+                ht_flight::EventKind::ShadowSnapshot => "git shadow snap",
+                ht_flight::EventKind::Fault => "fault event",
+                ht_flight::EventKind::StateTransition => "state transition",
+            };
+            (r.subsystem as u8, r.latency_us, ok, note)
+        })
+        .collect();
+
+    Ok(snapshot_from_flight_records(
+        host,
+        arch,
+        uptime_secs,
+        rss_kib,
+        tick_ms,
+        summary.total_published,
+        summary.total_drops,
+        &mapped,
+    ))
+}
+
+#[cfg(test)]
+mod flight_hud_tests {
+    use super::*;
+
+    #[test]
+    fn maps_recent_events_and_ring_counters_into_snapshot() {
+        let events = [
+            (1u8, 140u32, true, "knock ok"),
+            (3u8, 420u32, false, "wal retry"),
+        ];
+        let snap = snapshot_from_flight_records(
+            "tower-01",
+            "x86_64-linux",
+            3600,
+            65536,
+            250,
+            1024,
+            7,
+            &events,
+        );
+        assert_eq!(snap.ring_seq, 1024);
+        assert_eq!(snap.ring_drops, 7);
+        assert_eq!(snap.rows[0].latency_us, 140);
+        assert_eq!(snap.rows[0].state, SubsystemState::Online);
+        assert_eq!(snap.rows[2].latency_us, 420);
+        assert_eq!(snap.rows[2].state, SubsystemState::Fault);
+    }
+}
