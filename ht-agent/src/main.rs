@@ -1,23 +1,11 @@
-//! ht-agent — Resilient, WAL-journaled terminal coding agent for Hyper-Tower-Server.
-//!
-//! Invariants:
-//!   1. Zero external crate dependencies (pure `std` + system `curl` for TLS/HTTP2).
-//!   2. Every prompt, model reply, and tool result is fsynced to `.ht-agent/session.wal`
-//!      before advancing, surviving API 429/529 outages and socket resets.
-//!   3. Before any file mutation (`write_file` / `patch_file`), a `git stash create`
-//!      shadow snapshot hash is recorded for instant single-command rollback.
-
 use std::env;
+use std::fmt::Write as FmtWrite;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-
-// ============================================================================
-// 1. TYPES & INVARIANTS
-// ============================================================================
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BackendKind {
@@ -53,10 +41,6 @@ struct Telemetry {
     last_shadow_ref: String,
     status: &'static str,
 }
-
-// ============================================================================
-// 2. WAL JOURNAL & GIT SHADOW SNAPSHOTS
-// ============================================================================
 
 fn now_secs() -> u64 {
     SystemTime::now()
@@ -147,10 +131,6 @@ fn create_git_shadow_snapshot() -> String {
     }
 }
 
-// ============================================================================
-// 3. MINIMAL JSON ESCAPE / EXTRACT & RESILIENT CURL TRANSPORT
-// ============================================================================
-
 fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 8);
     out.push('"');
@@ -162,7 +142,6 @@ fn json_escape(s: &str) -> String {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             c if (c as u32) < 0x20 => {
-                use std::fmt::Write;
                 let _ = write!(out, "\\u{:04x}", c as u32);
             }
             c => out.push(c),
@@ -172,7 +151,6 @@ fn json_escape(s: &str) -> String {
     out
 }
 
-/// Extracts the first JSON string value associated with `"key": "..."` in a response payload.
 fn extract_json_string_field(json: &str, key: &str) -> Option<String> {
     let needle = format!("\"{}\"", key);
     let idx = json.find(&needle)?;
@@ -298,6 +276,7 @@ fn call_model_with_retry(
             "--data-binary",
             "@-",
         ]);
+
         match cfg.backend {
             BackendKind::Anthropic => {
                 cmd.args([
@@ -313,6 +292,7 @@ fn call_model_with_retry(
                 }
             }
         }
+
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -320,11 +300,13 @@ fn call_model_with_retry(
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("failed to spawn curl: {e}"))?;
+
         if let Some(mut stdin) = child.stdin.take() {
             stdin
                 .write_all(payload.as_bytes())
                 .map_err(|e| format!("failed writing payload to curl: {e}"))?;
         }
+
         let out = child
             .wait_with_output()
             .map_err(|e| format!("curl wait failed: {e}"))?;
@@ -369,10 +351,6 @@ fn call_model_with_retry(
     }
     Err("exhausted retries".to_string())
 }
-
-// ============================================================================
-// 4. DETERMINISTIC TOOL EXECUTION & ARTISAN HUD
-// ============================================================================
 
 enum ParsedTool {
     ReadFile(String),
