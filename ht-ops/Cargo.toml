@@ -11,3 +11,7 @@ strip = true
 
 # Built on its own, and not as part of the workspace above it.
 [workspace]
+
+[dependencies]
+ht-receipt = { path = "../ht-receipt" }
+ht-egress = { path = "../ht-egress" }

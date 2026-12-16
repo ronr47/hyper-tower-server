@@ -302,3 +302,128 @@ fn main() -> ExitCode {
         }
     }
 }
+
+pub mod preflight {
+    use ht_egress::{EgressError, EgressLease};
+    use ht_receipt::{BuildReceipt, VerifyStatus};
+    use std::fs;
+    use std::net::IpAddr;
+    use std::path::Path;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    pub struct UnitGateSpec<'a> {
+        pub unit_name: &'a str,
+        pub receipt_path: &'a Path,
+        pub receipt_key: &'a [u8],
+        pub allow_dirty: bool,
+        pub egress_lease_bytes: Option<&'a [u8]>,
+        pub egress_key: Option<&'a [u8]>,
+        pub dst_ip: Option<IpAddr>,
+        pub dst_port: Option<u16>,
+    }
+
+    pub fn verify_unit_preflight(spec: &UnitGateSpec<'_>) -> Result<(), String> {
+        let raw_receipt = fs::read_to_string(spec.receipt_path)
+            .map_err(|e| format!("{}: failed reading receipt {}: {e}", spec.unit_name, spec.receipt_path.display()))?;
+        let receipt = BuildReceipt::from_kv_str(&raw_receipt)
+            .map_err(|e| format!("{}: invalid receipt: {e}", spec.unit_name))?;
+
+        match receipt.verify(spec.receipt_key, spec.allow_dirty) {
+            VerifyStatus::Verified => {}
+            status => {
+                return Err(format!(
+                    "{}: build receipt check failed ({status:?}) for {}",
+                    spec.unit_name, receipt.artifact_path
+                ));
+            }
+        }
+
+        if let Some(lease_bytes) = spec.egress_lease_bytes {
+            let ekey = spec.egress_key.ok_or_else(|| {
+                format!("{}: egress lease provided without egress signing key", spec.unit_name)
+            })?;
+            let dst_ip = spec.dst_ip.ok_or_else(|| {
+                format!("{}: egress lease requires dst_ip", spec.unit_name)
+            })?;
+            let dst_port = spec.dst_port.ok_or_else(|| {
+                format!("{}: egress lease requires dst_port", spec.unit_name)
+            })?;
+
+            let lease = EgressLease::from_bytes(lease_bytes)
+                .map_err(|e: EgressError| format!("{}: malformed egress lease: {e:?}", spec.unit_name))?;
+            let now_sec = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+
+            lease
+                .authorize(spec.unit_name, dst_ip, dst_port, now_sec, ekey)
+                .map_err(|e: EgressError| format!("{}: egress lease denied: {e:?}", spec.unit_name))?;
+        }
+
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod preflight_tests {
+    use super::preflight::{verify_unit_preflight, UnitGateSpec};
+    use ht_egress::EgressLease;
+    use ht_receipt::{generate_receipt, hmac_sha256, to_hex_lower};
+    use std::fs;
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn passes_valid_receipt_and_egress_lease_and_blocks_tamper() {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let base = std::env::temp_dir().join(format!("ht_ops_gate_{}_{}", std::process::id(), now));
+        fs::create_dir_all(&base).expect("create temp dir");
+
+        let bin_path = base.join("ht-veil");
+        fs::write(&bin_path, b"veil-binary-v2").expect("write bin");
+
+        let rkey = b"receipt-test-key";
+        let mut receipt = generate_receipt(&bin_path, rkey).expect("gen receipt");
+        receipt.git_dirty = false;
+        receipt.hmac_sha256 = to_hex_lower(&hmac_sha256(rkey, receipt.canonical_payload().as_bytes()));
+
+        let receipt_path = base.join("ht-veil.receipt");
+        fs::write(&receipt_path, receipt.to_kv_string()).expect("write receipt");
+
+        let ekey = b"egress-test-key";
+        let dst_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 50));
+        let lease = EgressLease::mint(
+            "ht-veil.service",
+            dst_ip,
+            true,
+            443,
+            now,
+            300,
+            [7u8; 16],
+            ekey,
+        )
+        .expect("mint lease");
+        let lease_bytes = lease.to_bytes();
+
+        let ok_spec = UnitGateSpec {
+            unit_name: "ht-veil.service",
+            receipt_path: &receipt_path,
+            receipt_key: rkey,
+            allow_dirty: false,
+            egress_lease_bytes: Some(&lease_bytes),
+            egress_key: Some(ekey),
+            dst_ip: Some(dst_ip),
+            dst_port: Some(443),
+        };
+        assert_eq!(verify_unit_preflight(&ok_spec), Ok(()));
+
+        fs::write(&bin_path, b"tampered-binary").expect("tamper bin");
+        assert!(verify_unit_preflight(&ok_spec).is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}

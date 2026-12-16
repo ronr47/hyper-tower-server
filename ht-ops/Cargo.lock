@@ -3,5 +3,17 @@
 version = 4
 
 [[package]]
+name = "ht-egress"
+version = "0.1.0"
+
+[[package]]
 name = "ht-ops"
+version = "0.1.0"
+dependencies = [
+ "ht-egress",
+ "ht-receipt",
+]
+
+[[package]]
+name = "ht-receipt"
 version = "0.1.0"
