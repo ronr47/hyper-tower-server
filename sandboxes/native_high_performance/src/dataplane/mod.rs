@@ -58,6 +58,11 @@ pub unsafe fn scrape_database_page_block(
     if absolute_page_addr < DB_MMAP_BASE || page_end_addr > DB_MMAP_END {
         return Err("FAIL: Targeted DB Page allocation exceeds current memory-mapped file bounds");
     }
+    // Outside the ring, the head would index past its end, and a tail could never be caught up
+    // with, so unread entries would be overwritten.
+    if control_ring.head >= MAX_SCRAPE_ENTRIES || control_ring.tail >= MAX_SCRAPE_ENTRIES {
+        return Err("FAIL: Output ring head or tail lies outside the ring");
+    }
 
     let mut extraction_count: u32 = 0;
     let mut byte_cursor: u64 = absolute_page_addr;
@@ -101,4 +106,132 @@ pub unsafe fn scrape_database_page_block(
         byte_cursor += 16; 
     }
     Ok(extraction_count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Mutex, MutexGuard, OnceLock};
+
+    /// Both fixed regions, mapped once for the whole test binary. MAP_FIXED_NOREPLACE fails
+    /// instead of replacing a mapping that is already there, so this can never clobber memory.
+    fn regions() -> MutexGuard<'static, ()> {
+        static MAPPED: OnceLock<()> = OnceLock::new();
+        static LOCK: Mutex<()> = Mutex::new(());
+        MAPPED.get_or_init(|| {
+            for (base, size) in [(DB_MMAP_BASE, DB_MMAP_SIZE), (SCRAPE_RING_BASE, SCRAPE_RING_SIZE)] {
+                // SAFETY: anonymous memory at an address that is checked to be free.
+                let got = unsafe {
+                    libc::mmap(
+                        base as *mut libc::c_void,
+                        size as usize,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_PRIVATE
+                            | libc::MAP_ANONYMOUS
+                            | libc::MAP_NORESERVE
+                            | libc::MAP_FIXED_NOREPLACE,
+                        -1,
+                        0,
+                    )
+                };
+                assert_eq!(
+                    got as u64,
+                    base,
+                    "cannot map {base:#x}: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+        });
+        let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: both regions are mapped above and only touched while the lock is held.
+        unsafe {
+            std::ptr::write_bytes(DB_MMAP_BASE as *mut u8, 0, DB_PAGE_SIZE as usize * 2);
+            std::ptr::write_bytes(SCRAPE_RING_BASE as *mut u8, 0, SCRAPE_RING_SIZE as usize);
+            let last = DB_MMAP_END - DB_PAGE_SIZE as u64;
+            std::ptr::write_bytes(last as *mut u8, 0, DB_PAGE_SIZE as usize);
+        }
+        guard
+    }
+
+    fn poke(page: u32, cell: u64, value: u8) {
+        let addr = DB_MMAP_BASE + page as u64 * DB_PAGE_SIZE as u64 + cell;
+        // SAFETY: inside the mapped DB region; callers hold the lock from regions().
+        unsafe { (addr as *mut u8).write(value) };
+    }
+
+    fn slot(i: u32) -> ScrapedRecordDescriptor {
+        let addr = SCRAPE_RING_BASE + i as u64 * RING_ENTRY_STRIDE;
+        // SAFETY: inside the mapped ring; callers hold the lock from regions().
+        unsafe { (addr as *const ScrapedRecordDescriptor).read() }
+    }
+
+    fn scrape(ring: &mut ScraperControlRing, page: u32, marker: u8) -> Result<u32, &'static str> {
+        // SAFETY: regions() is held by every caller, so both ranges are mapped and private.
+        unsafe { scrape_database_page_block(ring, page, marker) }
+    }
+
+    const LAST_PAGE: u32 = (DB_MMAP_SIZE / DB_PAGE_SIZE as u64) as u32 - 1;
+
+    #[test]
+    fn markers_on_16_byte_cells_become_ring_entries() {
+        let _g = regions();
+        for cell in [0, 16, 4080] {
+            poke(1, cell, 0xAB);
+        }
+        poke(1, 1, 0xAB); // not at the start of a cell: ignored
+        let mut ring = ScraperControlRing { head: 0, tail: 0 };
+        assert_eq!(scrape(&mut ring, 1, 0xAB), Ok(3));
+        assert_eq!(ring.head, 3);
+        let base = DB_MMAP_BASE + DB_PAGE_SIZE as u64;
+        for (i, cell) in [0u64, 16, 4080].into_iter().enumerate() {
+            let d = slot(i as u32);
+            assert_eq!(
+                (d.record_id, d.absolute_data_offset, d.data_len, d.valid_flag),
+                (10_000 + i as u64, base + cell, 128, 1)
+            );
+        }
+    }
+
+    #[test]
+    fn the_last_page_is_read_and_the_one_after_it_refused() {
+        let _g = regions();
+        poke(LAST_PAGE, 4080, 7);
+        let mut ring = ScraperControlRing { head: 0, tail: 0 };
+        assert_eq!(scrape(&mut ring, LAST_PAGE, 7), Ok(1));
+        for page in [LAST_PAGE + 1, u32::MAX] {
+            assert!(scrape(&mut ring, page, 7).is_err(), "page {page}");
+        }
+        assert_eq!(ring.head, 1);
+    }
+
+    #[test]
+    fn a_full_ring_is_an_error_and_keeps_one_slot_free() {
+        let _g = regions();
+        for cell in [0, 16, 32] {
+            poke(0, cell, 9);
+        }
+        let mut ring = ScraperControlRing { head: MAX_SCRAPE_ENTRIES - 2, tail: 0 };
+        assert!(scrape(&mut ring, 0, 9).is_err());
+        assert_eq!(ring.head, MAX_SCRAPE_ENTRIES - 1);
+    }
+
+    #[test]
+    fn a_head_outside_the_ring_is_an_error_not_a_panic() {
+        for head in [MAX_SCRAPE_ENTRIES, MAX_SCRAPE_ENTRIES + 7, u32::MAX] {
+            let _g = regions();
+            poke(0, 0, 5);
+            let mut ring = ScraperControlRing { head, tail: 0 };
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| scrape(&mut ring, 0, 5)));
+            assert!(matches!(r, Ok(Err(_))), "head {head}: {r:?}");
+        }
+    }
+
+    #[test]
+    fn a_tail_outside_the_ring_is_an_error_instead_of_overwriting_unread_entries() {
+        let _g = regions();
+        poke(0, 0, 5);
+        let mut ring = ScraperControlRing { head: 0, tail: MAX_SCRAPE_ENTRIES + 1 };
+        assert!(scrape(&mut ring, 0, 5).is_err());
+        assert_eq!(ring.head, 0, "nothing may be written");
+    }
 }
