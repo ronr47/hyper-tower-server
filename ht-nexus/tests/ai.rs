@@ -79,7 +79,10 @@ fn ht_ai(args: &[&str], stdin: Option<&str>) -> Output {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().unwrap();
     if let Some(text) = stdin {
-        child.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
+        let mut pipe = child.stdin.take().unwrap();
+        if let Err(err) = pipe.write_all(text.as_bytes()) {
+            assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe, "unexpected stdin write error: {err}");
+        }
     }
     child.wait_with_output().unwrap()
 }
