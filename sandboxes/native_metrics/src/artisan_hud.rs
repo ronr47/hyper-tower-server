@@ -242,7 +242,6 @@ pub fn snapshot_from_flight_records(
     }
 }
 
-#[allow(unexpected_cfgs)]
 #[cfg(feature = "ht-flight")]
 pub fn load_hud_snapshot_from_flight<P: AsRef<std::path::Path>>(
     path: P,
