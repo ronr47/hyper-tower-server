@@ -50,7 +50,11 @@ impl KnockPacketV2 {
             IpAddr::V6(v6) => v6,
         };
         Self {
-            flags: if strict { FLAG_STRICT_IP } else { FLAG_SUBNET_PREFIX },
+            flags: if strict {
+                FLAG_STRICT_IP
+            } else {
+                FLAG_SUBNET_PREFIX
+            },
             target_port,
             timestamp_sec,
             nonce,
