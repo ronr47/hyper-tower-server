@@ -30,3 +30,4 @@ systemd/
 sandboxes/*/target/
 native_high_performance/native_high_performance
 .ht-agent/*.wal
+.ht-agent/
