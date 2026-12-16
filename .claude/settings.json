@@ -1,0 +1,26 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/home/ron/src/linum/hyper-tower-server/.claude/hooks/pre_edit_shadow.sh"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/home/ron/src/linum/hyper-tower-server/.claude/hooks/post_edit_clippy.sh"
+          }
+        ]
+      }
+    ]
+  }
+}
