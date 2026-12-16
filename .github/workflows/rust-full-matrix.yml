@@ -1,0 +1,35 @@
+name: Hyper-Tower Full Workspace & Standalone Matrix
+
+on:
+  push:
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-all-crates:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        manifest:
+          - Cargo.toml
+          - ht-nexus/Cargo.toml
+          - ht-qbuild/Cargo.toml
+          - ht-veil/Cargo.toml
+          - ht-sentry/Cargo.toml
+          - ht-ops/Cargo.toml
+          - ht-qforge/Cargo.toml
+          - ht-qoracle/Cargo.toml
+          - ht-linumfs/Cargo.toml
+          - det-topo-evo/Cargo.toml
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Test (${{ matrix.manifest }})
+        run: cargo test --manifest-path "${{ matrix.manifest }}" --all-targets
+      - name: Clippy (${{ matrix.manifest }})
+        run: cargo clippy --manifest-path "${{ matrix.manifest }}" --all-targets -- -D warnings
