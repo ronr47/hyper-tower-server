@@ -28,3 +28,34 @@ jobs:
 
       - name: Run tests
         run: cargo test --verbose --workspace
+
+  standalone:
+    name: Test ${{ matrix.crate }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        crate:
+          - det-topo-evo
+          - ht-linumfs
+          - ht-nexus
+          - ht-ops
+          - ht-qbuild
+          - ht-qforge
+          - ht-qoracle
+          - ht-sentry
+          - ht-veil
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ${{ matrix.crate }}
+
+      - name: Run tests
+        run: cargo test --locked --verbose --manifest-path ${{ matrix.crate }}/Cargo.toml
