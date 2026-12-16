@@ -13,7 +13,7 @@ fn main() {
     // Simulate an ultra-fast atomic operation/pointer manipulation loop
     for _ in 0..1_000_000 {
         // Direct black-box hint to prevent the compiler from optimizing the loop away
-        std::hint::black_box(data_packet = data_packet.wrapping_add(1));
+        data_packet = std::hint::black_box(data_packet.wrapping_add(1));
     }
 
     let duration = start.elapsed();

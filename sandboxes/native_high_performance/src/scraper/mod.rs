@@ -8,7 +8,7 @@ pub const DB_MMAP_SIZE: u64 = 64 * 1024 * 1024;
 pub const DB_MMAP_END: u64  = DB_MMAP_BASE + DB_MMAP_SIZE;
 
 pub const SCRAPE_RING_BASE: u64 = 0x7800_0000;
-pub const SCRAPE_RING_SIZE: u64 = 1 * 1024 * 1024; 
+pub const SCRAPE_RING_SIZE: u64 = 1024 * 1024; 
 pub const SCRAPE_RING_END: u64  = SCRAPE_RING_BASE + SCRAPE_RING_SIZE;
 
 pub const DB_PAGE_SIZE: u32 = 4096; 

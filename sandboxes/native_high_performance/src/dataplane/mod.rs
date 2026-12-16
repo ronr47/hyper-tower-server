@@ -9,7 +9,7 @@ pub const DB_MMAP_SIZE: u64 = 64 * 1024 * 1024;
 pub const DB_MMAP_END: u64  = DB_MMAP_BASE + DB_MMAP_SIZE;
 
 pub const SCRAPE_RING_BASE: u64 = 0x7800_0000;
-pub const SCRAPE_RING_SIZE: u64 = 1 * 1024 * 1024; 
+pub const SCRAPE_RING_SIZE: u64 = 1024 * 1024; 
 pub const SCRAPE_RING_END: u64  = SCRAPE_RING_BASE + SCRAPE_RING_SIZE;
 
 pub const DB_PAGE_SIZE: u32 = 4096; 
@@ -30,6 +30,18 @@ pub struct ScraperControlRing {
     pub tail: u32,
 }
 
+/// Copies the cells of one page that hold `target_magic_marker` into the output ring.
+///
+/// # Safety
+///
+/// The function reads and writes fixed addresses, not memory it was given. The caller must make
+/// sure that, for the whole call:
+/// - `DB_MMAP_BASE..DB_MMAP_END` is mapped and readable;
+/// - `SCRAPE_RING_BASE..SCRAPE_RING_END` is mapped and writable;
+/// - nothing else reads or writes the ring slots it fills, and no Rust reference points into
+///   either range.
+///
+/// The bounds of both ranges are checked here; their mapping is not.
 pub unsafe fn scrape_database_page_block(
     control_ring: &mut ScraperControlRing,
     file_page_index: u32,
