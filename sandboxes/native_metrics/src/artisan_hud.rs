@@ -119,8 +119,8 @@ fn format_tty_grid(buf: &mut String, s: &SystemSnapshot) {
     let _ = writeln!(buf, "{}", "─".repeat(80));
     let _ = writeln!(
         buf,
-        "{:<16} {:<8} {:>9}   {:>9}   {}",
-        "SUBSYSTEM", "STATE", "LATENCY", "QUEUE", "INVARIANT"
+        "{:<16} {:<8} {:>9}   {:>9}   INVARIANT",
+        "SUBSYSTEM", "STATE", "LATENCY", "QUEUE"
     );
     for row in &s.rows {
         let lat_ms = f64::from(row.latency_us) / 1000.0;
