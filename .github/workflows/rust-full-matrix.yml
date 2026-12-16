@@ -27,6 +27,7 @@ jobs:
           - ht-agent/Cargo.toml
           - ht-flight/Cargo.toml
           - ht-receipt/Cargo.toml
+          - ht-egress/Cargo.toml
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

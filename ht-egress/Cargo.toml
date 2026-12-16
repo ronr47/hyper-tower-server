@@ -1,0 +1,13 @@
+[workspace]
+
+[package]
+name = "ht-egress"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency signed outbound egress lease minting and verification for Hyper-Tower-Server"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
