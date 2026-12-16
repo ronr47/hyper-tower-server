@@ -167,6 +167,7 @@ fn format_plain_log(buf: &mut String, s: &SystemSnapshot) {
 
 /// Builds a `SystemSnapshot` from a pre-loaded `FlightSummary` and slice of `FlightRecord`s.
 /// Keep `records` ordered by `seq` ascending so the newest event per subsystem wins.
+#[allow(clippy::too_many_arguments)]
 pub fn snapshot_from_flight_records(
     host: &'static str,
     arch: &'static str,
@@ -241,6 +242,7 @@ pub fn snapshot_from_flight_records(
     }
 }
 
+#[allow(unexpected_cfgs)]
 #[cfg(feature = "ht-flight")]
 pub fn load_hud_snapshot_from_flight<P: AsRef<std::path::Path>>(
     path: P,
