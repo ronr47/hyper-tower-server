@@ -1,4 +1,6 @@
+mod ai;
 mod jobs;
+mod json;
 mod meters;
 mod signals;
 mod term;
@@ -115,11 +117,11 @@ fn render_dashboard(topo: &SiliconTopo, ws: &Path) {
     println!();
 
     println!("--------------------------------------------------------------------------------");
-    println!("VERBS      : ht ui | ht topo | ht build [node] | ht test | ht forge [bin] | ht ram <cmd> | ht beam <host> <bin>");
+    println!("VERBS      : ht ui | ht topo | ht build [node] | ht test | ht forge [bin] | ht ram <cmd> | ht beam <host> <bin> | ht ai <prompt>");
 }
 
 /// The command's own exit code, or 128 plus the signal that ended it, as in a shell.
-fn exit_code(status: ExitStatus) -> ExitCode {
+pub(crate) fn exit_code(status: ExitStatus) -> ExitCode {
     let code = status
         .code()
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
@@ -257,6 +259,7 @@ fn main() -> ExitCode {
                 }
             }
         }
+        "ai" => ai::dispatch(&ws, &args[2..]),
         "beam" => {
             let (Some(host), Some(bin_arg)) = (args.get(2), args.get(3)) else {
                 eprintln!("usage: ht beam <user@host> <path/to/binary>");
