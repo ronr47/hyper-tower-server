@@ -987,6 +987,26 @@ fn parse_flag_val(args: &[String], flag: &str) -> Option<String> {
 }
 
 fn run_qec_sim_cli(args: &[String]) {
+    if args.iter().any(|a| a == "--qec-sweep") {
+        let w = parse_flag_val(args, "--workers")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(2)
+            .max(1);
+        let cap = parse_flag_val(args, "--osd-cap-us")
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(1.8)
+            .max(0.01);
+        let b = bp_osd_timing::QecTimingBudget {
+            cycle_us: 1.0,
+            bp_latency_us: 0.35,
+            osd_cap_us: cap,
+            confidence_threshold: 0.85,
+            workers: w,
+            max_queue_depth: 16,
+        };
+        bp_osd_timing::run_sweep_table(b, 1_000, 0x42);
+        return;
+    }
     let physical_error_rate = parse_flag_val(args, "--p-err")
         .and_then(|v| v.parse::<f64>().ok())
         .unwrap_or(0.005)
@@ -1032,7 +1052,7 @@ fn run_qec_sim_cli(args: &[String]) {
 
 fn main() {
     let cli_args: Vec<String> = env::args().collect();
-    if cli_args.iter().any(|a| a == "--qec-sim") {
+    if cli_args.iter().any(|a| a == "--qec-sim" || a == "--qec-sweep") {
         run_qec_sim_cli(&cli_args);
         return;
     }

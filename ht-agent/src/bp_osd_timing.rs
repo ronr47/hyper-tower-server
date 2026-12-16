@@ -1,16 +1,10 @@
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct QecTimingBudget {
-    /// Syndrome cycle duration in microseconds.
     pub cycle_us: f64,
-    /// Mean belief-propagation (BP) decode latency in microseconds.
     pub bp_latency_us: f64,
-    /// Hard latency cap for bounded OSD post-processing in microseconds.
     pub osd_cap_us: f64,
-    /// Minimum confidence required to accept BP without OSD escalation (0.0..=1.0).
     pub confidence_threshold: f64,
-    /// Number of parallel decoder workers.
     pub workers: usize,
-    /// Maximum tolerated syndrome queue depth (in rounds) before a deadline miss is counted.
     pub max_queue_depth: usize,
 }
 
@@ -28,7 +22,6 @@ pub struct BacklogSummary {
     pub backlog_unstable: bool,
 }
 
-/// Deterministic LCG (0..1) so simulations are reproducible with zero external dependencies.
 fn lcg_next_unit(state: &mut u64) -> f64 {
     *state = state
         .wrapping_mul(6364136223846793005)
@@ -37,7 +30,7 @@ fn lcg_next_unit(state: &mut u64) -> f64 {
     top_bits / ((1_u64 << 53) as f64)
 }
 
-/// Simulates syndrome extraction rounds with confidence-gated BP-OSD routing and hard OSD caps.
+/// Simulates syndrome rounds with confidence-gated OSD escalation and per-cycle worker capacity.
 pub fn simulate_bp_osd_timing(
     budget: QecTimingBudget,
     rounds: usize,
@@ -56,18 +49,16 @@ pub fn simulate_bp_osd_timing(
     let mut osd_escalations: usize = 0;
     let mut total_decode_us: f64 = 0.0;
 
-    // Total decode capacity across all workers per syndrome cycle (in us of work).
     let worker_capacity_per_cycle_us = (workers as f64) * cycle_us;
 
     for _ in 0..rounds {
-        // Synthetic confidence proxy: higher physical error rate lowers expected BP confidence.
         let noise_draw = lcg_next_unit(&mut rng_state);
         let confidence = (1.0 - (p_err * 6.0 * (0.5 + noise_draw))).clamp(0.0, 1.0);
 
         let decode_us = if confidence < conf_thresh {
             osd_escalations += 1;
-            // OSD work scales with noise draw but is strictly capped at `osd_cap_us`.
-            let raw_osd = budget.bp_latency_us + (budget.osd_cap_us - budget.bp_latency_us) * (0.4 + 0.6 * noise_draw);
+            let raw_osd = budget.bp_latency_us
+                + (budget.osd_cap_us - budget.bp_latency_us) * (0.4 + 0.6 * noise_draw);
             raw_osd.min(budget.osd_cap_us).max(budget.bp_latency_us)
         } else {
             budget.bp_latency_us
@@ -75,7 +66,6 @@ pub fn simulate_bp_osd_timing(
 
         total_decode_us += decode_us;
 
-        // 1 new syndrome arrives this cycle; compute additional backlog if decode work exceeds per-cycle capacity.
         let extra_rounds_added = if decode_us > worker_capacity_per_cycle_us {
             ((decode_us - worker_capacity_per_cycle_us) / cycle_us).ceil() as usize
         } else {
@@ -84,7 +74,6 @@ pub fn simulate_bp_osd_timing(
 
         queue = queue.saturating_add(1 + extra_rounds_added);
 
-        // Drain 1 completed syndrome round per cycle when decode fits inside per-cycle capacity.
         if decode_us <= worker_capacity_per_cycle_us && queue > 0 {
             queue -= 1;
         }
@@ -115,6 +104,29 @@ pub fn simulate_bp_osd_timing(
         max_queue_depth_observed,
         deadline_misses,
         backlog_unstable: utilization >= 1.0 || deadline_misses > 0,
+    }
+}
+
+/// Runs a deterministic sweep over physical error rates and prints a scannable telemetry table.
+pub fn run_sweep_table(base_budget: QecTimingBudget, rounds: usize, seed: u64) {
+    let error_rates = [0.002_f64, 0.005, 0.012, 0.025, 0.040];
+    println!(
+        "{:<8} {:<8} {:<8} {:<8} {:<8} {:<8} {:<8}",
+        "P_ERR", "UTIL", "OSD_RATE", "MEAN_US", "MAX_Q", "MISSES", "STATE"
+    );
+    for (idx, &p_err) in error_rates.iter().enumerate() {
+        let s = simulate_bp_osd_timing(base_budget, rounds, p_err, seed ^ (idx as u64));
+        let state = if s.backlog_unstable { "UNSTABLE" } else { "STABLE" };
+        println!(
+            "{:<8.4} {:<8.3} {:<8.3} {:<8.3} {:<8} {:<8} {:<8}",
+            p_err,
+            s.utilization,
+            s.osd_escalation_rate,
+            s.mean_decode_us,
+            s.max_queue_depth_observed,
+            s.deadline_misses,
+            state
+        );
     }
 }
 
