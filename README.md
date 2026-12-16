@@ -17,7 +17,7 @@ unless you bind it there.
 | `sandboxes/volatile_os_engine` | Localhost diskstats probe with I/O timeouts, plus a `bench` bin | root workspace |
 | `tools/sovereign/sovereign_shield` | Secret scanner for the tree, plus `host_fortress` (kernel, SSH and `/usr/local/bin` sentinel) | root workspace |
 | `det-topo-evo` | Deterministic topology evolution; `--publish` writes a checksummed snapshot to shared memory, with a dashboard “time machine” | standalone |
-| `ht-nexus` | `ht`: one command for the workstation tools (`ui`, `build`, `test`, `forge`, `ram`, `beam`) | standalone |
+| `ht-nexus` | `ht`: one command for the workstation tools (`ui`, `build`, `test`, `forge`, `ram`, `beam`, `ai`) | standalone |
 | `ht-qbuild` | Small incremental build runner driven by the `Hyperfile` | standalone |
 | `ht-qoracle` | Simulated quantum annealer for Ising problems | standalone |
 | `ht-qforge` | ELF inspector with a CPU core probe; never passes control codes to the terminal | standalone |
@@ -45,6 +45,69 @@ ht-qbuild [node]
 ```
 
 CI (`.github/workflows/rust.yml`) runs the root workspace and every standalone crate.
+
+## ht ai — a local model, loopback only
+
+```sh
+ht ai serve                                  # llama-server, Vulkan, all layers on the GPU, 127.0.0.1:18080
+ht ai doctor                                 # server identity, loaded model, GPU offload (from /proc)
+ht ai "explain this error"                   # answer on stdout
+cat notes.md | ht ai summarize in 3 lines    # piped text is appended to the prompt
+ht ai --json --seed 7 "classify: $line"      # one line of JSON, errors included
+ht ai --backend ollama -m qwen3:8b "hi"      # ollama on 127.0.0.1:11434
+ht ai bench --model /path/model.gguf         # CPU vs GPU numbers for one model
+```
+
+- **Never leaves the machine.** `--host` (or `HT_AI_HOST`) must be a literal loopback
+  `ip:port` — `127.0.0.0/8` or `[::1]`. Names such as `localhost` are refused because they
+  go through `/etc/hosts` and the resolver; the connected peer is checked again after
+  connecting. A refused host exits 2 before any socket is opened.
+- **Deterministic by default.** Temperature 0, seed 42, `stream:false`, Qwen3 thinking off
+  (`--think` turns it on). The same model, llama.cpp build and device give the same answer;
+  GPU kernels and batch sizes are not guaranteed bit-identical across builds or devices.
+- **No silent fallback.** If the chosen backend is down, the command fails and says how to
+  start it or pick another; it never answers from a different model than the one asked.
+- **Exit codes:** 0 ok · 1 backend failed, timed out or is unhealthy · 2 usage or configuration.
+- **Settings:** flags win over `HT_AI_BACKEND`, `HT_AI_HOST`, `HT_AI_MODEL`; `serve` uses
+  `HT_LLAMA_SERVER`, else `~/src/ai/llama.cpp/build-vulkan/bin/llama-server`, else
+  `llama-server` on `PATH`.
+- **Port 18080**, not llama-server's default 8080: on this workstation 8080 and 8081 are held
+  by other programs. `doctor` tells llama-server from whatever else answers on a port.
+
+### Benchmark (Intel Arc 130V/140V, Lunar Lake, Vulkan)
+
+Measured 2026-12-16, llama.cpp build 13190 (`e43fe3ba5`), 31 GiB RAM, on mains power. Two
+full runs; where they differ by more than 5 % both are shown (first / idle re-run).
+
+| Model (Q4_K_M) | Device | Prompt tok/s (pp512) | Generate tok/s (tg128) | RSS MiB | GPU MiB |
+|---|---|---:|---:|---:|---:|
+| qwen2.5-coder 0.5B instruct | CPU | 199 / 197 | 61.5 / 60.5 | 579 | 0 |
+| qwen2.5-coder 0.5B instruct | Vulkan | 6437 / 6405 | 159 / 153 | 148 | 872 |
+| qwen2.5-coder 7B (`qwen2.5-coder-16k.gguf`) | CPU | 17.1 / 17.0 | 6.5 / 6.3 | 7742 | 0 |
+| qwen2.5-coder 7B (`qwen2.5-coder-16k.gguf`) | Vulkan | 581 / 460 | 19.5 / 17.1 | 148 | 4908 |
+| Qwen3 8B | CPU | 15.3 / 15.1 | 6.0 / 5.9 | 8268 | 0 |
+| Qwen3 8B | Vulkan | 502 / 444 | 16.9 / 17.3 | 148–162 | 5280 |
+
+Reproduce with `ht-nexus/bench/llm_bench.sh model.gguf ...` (llama-bench, 3 repetitions;
+CPU runs use `-dev none` so nothing is offloaded). `gpu MiB` is the process's
+`drm-total-*` memory from `/proc/PID/fdinfo`; on this integrated GPU it is shared system
+RAM, which is why `rss` falls when the model moves to the GPU.
+
+**What this settles.** The GPU is not optional: on every model it is 27–34× faster at reading
+a prompt and 2.5–3× faster at writing, and it moves the weights out of process RSS.
+`ht ai serve` therefore always passes `-ngl 99`, and runs the Vulkan build, because the
+packaged `/usr/bin/llama-server` sees no GPU at all.
+
+**Default model: `/opt/models/Qwen3-8B-Q4_K_M.gguf`** (`RECOMMENDED_MODEL` in `src/ai.rs`):
+about 17 tok/s generation — a 200-token answer in roughly 12 s — and 6.1 GiB of GPU memory
+once llama-server adds an 8192-token context (as `ht ai doctor` reports it). The 7B coder is
+no faster in practice (the two runs overlap) and is the better pick only for code; the 0.5B
+model is 9× faster and suits short, mechanical tasks. The 300 s default `--timeout` covers a
+full 1024-token answer (~60 s) plus an 8192-token prompt (~18 s) with margin.
+
+Live check against `ht ai serve` with Qwen3 8B: `doctor` reported HEALTHY with `-ngl 99` and
+6136 MiB on the GPU; a 42-token piped prompt answered in 1.7 s at 17.5 tok/s; the same prompt
+with the same seed gave the same answer twice.
 
 ## telemetry_server
 
