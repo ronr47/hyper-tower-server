@@ -45,6 +45,11 @@ pub unsafe fn scrape_database_page_block(
     if absolute_page_addr < DB_MMAP_BASE || page_end_addr > DB_MMAP_END {
         return Err("FAIL: Targeted DB Page allocation exceeds current memory-mapped file bounds");
     }
+    // Outside the ring, the head would index past its end, and a tail could never be caught up
+    // with, so unread entries would be overwritten.
+    if control_ring.head >= MAX_SCRAPE_ENTRIES || control_ring.tail >= MAX_SCRAPE_ENTRIES {
+        return Err("FAIL: Output ring head or tail lies outside the ring");
+    }
 
     let mut extraction_count: u32 = 0;
     let mut byte_cursor: u64 = absolute_page_addr;

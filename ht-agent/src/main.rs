@@ -9,6 +9,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod bp_osd_timing;
 
+/// Tool results are cut to this many characters before the model sees them.
+const TOOL_OUTPUT_CAP: usize = 16_384;
+/// Model calls one prompt may make by asking for tools. With --yes nothing else stops a loop,
+/// and each call may be paid for.
+const MAX_TOOL_STEPS: u32 = 24;
+/// Names HT_AGENT_FAILOVER may list.
+const PROVIDER_NAMES: [&str; 4] = ["anthropic", "openai", "local", "ollama"];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BackendKind {
     Anthropic,
@@ -112,6 +120,37 @@ fn append_wal(path: &Path, role: &str, content: &str) -> io::Result<()> {
     f.sync_all()
 }
 
+/// Records one entry in the WAL and in the history. A failed write is reported, not hidden:
+/// the session goes on, but it would not be there after a restart.
+fn journal(cfg: &AgentConfig, history: &mut Vec<WalEntry>, role: &str, content: String) {
+    if let Err(e) = append_wal(&cfg.wal_path, role, &content) {
+        eprintln!("warning: could not write {}: {e}", cfg.wal_path.display());
+    }
+    history.push(WalEntry {
+        ts: now_secs(),
+        role: role.to_string(),
+        content,
+    });
+}
+
+/// Moves the WAL to archive/ next to it, so /reset never deletes a session.
+fn rotate_wal_archive(wal_path: &Path) -> Result<Option<PathBuf>, String> {
+    if !wal_path.exists() {
+        return Ok(None);
+    }
+    let parent = wal_path.parent().unwrap_or_else(|| Path::new(".ht-agent"));
+    let archive_dir = parent.join("archive");
+    fs::create_dir_all(&archive_dir)
+        .map_err(|e| format!("failed creating WAL archive dir: {e}"))?;
+    let mut archived = archive_dir.join(format!("session-{}.wal", now_secs()));
+    if archived.exists() {
+        archived = archive_dir.join(format!("session-{}-{}.wal", now_secs(), std::process::id()));
+    }
+    fs::rename(wal_path, &archived)
+        .map_err(|e| format!("failed rotating WAL to {}: {e}", archived.display()))?;
+    Ok(Some(archived))
+}
+
 fn load_wal(path: &Path) -> io::Result<Vec<WalEntry>> {
     if !path.exists() {
         return Ok(Vec::new());
@@ -134,18 +173,61 @@ fn load_wal(path: &Path) -> io::Result<Vec<WalEntry>> {
     Ok(entries)
 }
 
-fn create_git_shadow_snapshot() -> String {
-    match Command::new("git").args(["stash", "create"]).output() {
-        Ok(out) if out.status.success() => {
-            let hash = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if hash.is_empty() {
-                "clean-tree".to_string()
-            } else {
-                hash.chars().take(12).collect()
-            }
-        }
-        _ => "no-git".to_string(),
+fn git_stdout(args: &[&str]) -> Option<String> {
+    let out = Command::new("git").args(args).output().ok()?;
+    if !out.status.success() {
+        return None;
     }
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// A commit holding the tracked files as they are now, for /undo. `git stash create` makes it
+/// without touching the stash list or the files; on a clean tree it makes nothing, and then HEAD
+/// is that state. The full hash, so it can never be ambiguous. Untracked files are not in it.
+fn create_git_shadow_snapshot() -> String {
+    match git_stdout(&["stash", "create"]) {
+        Some(hash) if !hash.is_empty() => hash,
+        Some(_) => git_stdout(&["rev-parse", "HEAD"]).unwrap_or_else(|| "no-git".to_string()),
+        None => "no-git".to_string(),
+    }
+}
+
+fn is_restorable_shadow_ref(shadow_ref: &str) -> bool {
+    shadow_ref.len() >= 7 && shadow_ref.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// Puts every tracked file back as it was in `shadow_ref`, from the top of the repository.
+/// Returns a snapshot of the state just before, so an /undo can itself be undone.
+fn restore_git_shadow_snapshot(shadow_ref: &str) -> Result<String, String> {
+    if !is_restorable_shadow_ref(shadow_ref) {
+        return Err(format!(
+            "no restorable git shadow snapshot ('{shadow_ref}')"
+        ));
+    }
+    git_stdout(&[
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        &format!("{shadow_ref}^{{commit}}"),
+    ])
+    .ok_or_else(|| format!("shadow commit '{shadow_ref}' not found"))?;
+    let pre_undo = create_git_shadow_snapshot();
+    let out = Command::new("git")
+        .args(["checkout", shadow_ref, "--", ":/"])
+        .output()
+        .map_err(|e| format!("failed to run git checkout: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git checkout failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(pre_undo)
+}
+
+/// At most 12 characters of a snapshot id, for display.
+fn short_ref(shadow_ref: &str) -> &str {
+    shadow_ref.get(..12).unwrap_or(shadow_ref)
 }
 
 fn json_escape(s: &str) -> String {
@@ -190,15 +272,19 @@ fn extract_json_string_field(json: &str, key: &str) -> Option<String> {
                 'r' => out.push('\r'),
                 't' => out.push('\t'),
                 'u' => {
-                    let mut hex = String::with_capacity(4);
-                    for _ in 0..4 {
-                        hex.push(chars.next()?);
-                    }
-                    if let Ok(code) = u32::from_str_radix(&hex, 16) {
-                        if let Some(ch) = char::from_u32(code) {
-                            out.push(ch);
+                    let mut code = read_hex4(&mut chars)?;
+                    // Characters outside the BMP (emoji) come as a \uD8xx\uDCxx pair.
+                    if (0xD800..0xDC00).contains(&code) {
+                        let mut ahead = chars.clone();
+                        if ahead.next() == Some('\\') && ahead.next() == Some('u') {
+                            let low = read_hex4(&mut ahead)?;
+                            if (0xDC00..0xE000).contains(&low) {
+                                code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                                chars = ahead;
+                            }
                         }
                     }
+                    out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
                 }
                 other => out.push(other),
             },
@@ -206,6 +292,11 @@ fn extract_json_string_field(json: &str, key: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn read_hex4(chars: &mut std::str::Chars) -> Option<u32> {
+    let hex: String = (0..4).map(|_| chars.next()).collect::<Option<_>>()?;
+    u32::from_str_radix(&hex, 16).ok()
 }
 
 fn build_request_body(provider: &ProviderTarget, history: &[WalEntry]) -> String {
@@ -579,48 +670,42 @@ enum ParsedTool {
 fn parse_tool_directive(reply: &str) -> Option<ParsedTool> {
     let trimmed = reply.trim();
     if let Some(rest) = trimmed.strip_prefix("TOOL: read_file ") {
-        let path = rest.lines().next()?.trim().to_string();
-        return Some(ParsedTool::ReadFile(path));
+        return first_line(rest).map(ParsedTool::ReadFile);
     }
     if let Some(rest) = trimmed.strip_prefix("TOOL: run_cmd ") {
-        let cmd = rest.lines().next()?.trim().to_string();
-        return Some(ParsedTool::RunCmd(cmd));
+        return first_line(rest).map(ParsedTool::RunCmd);
     }
     if let Some(rest) = trimmed.strip_prefix("TOOL: write_file ") {
-        let mut lines = rest.lines();
-        let path = lines.next()?.trim().to_string();
-        let marker = lines.next()?.trim();
-        if marker != "<<<CONTENT" {
-            return None;
-        }
-        let body_start = rest.find("<<<CONTENT\n")? + "<<<CONTENT\n".len();
-        let body_end = rest.rfind("\nCONTENT>>>")?;
-        if body_end < body_start {
-            return None;
-        }
-        return Some(ParsedTool::WriteFile {
-            path,
-            content: rest[body_start..body_end].to_string(),
-        });
+        let (path, content) = fenced_block(rest, "CONTENT")?;
+        return Some(ParsedTool::WriteFile { path, content });
     }
     if let Some(rest) = trimmed.strip_prefix("TOOL: patch_file ") {
-        let mut lines = rest.lines();
-        let path = lines.next()?.trim().to_string();
-        let marker = lines.next()?.trim();
-        if marker != "<<<DIFF" {
-            return None;
-        }
-        let body_start = rest.find("<<<DIFF\n")? + "<<<DIFF\n".len();
-        let body_end = rest.rfind("\nDIFF>>>")?;
-        if body_end < body_start {
-            return None;
-        }
-        return Some(ParsedTool::PatchFile {
-            path,
-            diff: rest[body_start..body_end].to_string(),
-        });
+        let (path, diff) = fenced_block(rest, "DIFF")?;
+        return Some(ParsedTool::PatchFile { path, diff });
     }
     None
+}
+
+/// The argument on the directive's own line; None when it is empty.
+fn first_line(rest: &str) -> Option<String> {
+    let arg = rest.lines().next()?.trim();
+    (!arg.is_empty()).then(|| arg.to_string())
+}
+
+/// `<path>\n<<<TAG\n<body>TAG>>>`. The body keeps the newline of its last line, so a written
+/// file ends in one; an empty body is allowed. Windows line ends are accepted.
+fn fenced_block(rest: &str, tag: &str) -> Option<(String, String)> {
+    let rest = rest.replace("\r\n", "\n");
+    let (path_line, after) = rest.split_once('\n')?;
+    let path = path_line.trim();
+    let open = format!("<<<{tag}\n");
+    let close = format!("{tag}>>>");
+    let body = after.trim_start_matches([' ', '\t']).strip_prefix(&open)?;
+    let end = body.rfind(&close)?;
+    if path.is_empty() || (end > 0 && !body[..end].ends_with('\n')) {
+        return None;
+    }
+    Some((path.to_string(), body[..end].to_string()))
 }
 
 fn confirm_action(cfg: &AgentConfig, desc: &str) -> bool {
@@ -642,7 +727,7 @@ fn execute_tool(cfg: &AgentConfig, tool: ParsedTool, telem: &mut Telemetry) -> S
     match tool {
         ParsedTool::ReadFile(path) => match fs::read_to_string(&path) {
             Ok(data) => {
-                let capped: String = data.chars().take(16_384).collect();
+                let capped: String = data.chars().take(TOOL_OUTPUT_CAP).collect();
                 format!("TOOL_RESULT read_file ({path}):\n{capped}")
             }
             Err(e) => format!("TOOL_ERROR read_file ({path}): {e}"),
@@ -659,7 +744,7 @@ fn execute_tool(cfg: &AgentConfig, tool: ParsedTool, telem: &mut Telemetry) -> S
                     let combined: String =
                         format!("exit={code}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}")
                             .chars()
-                            .take(16_384)
+                            .take(TOOL_OUTPUT_CAP)
                             .collect();
                     format!("TOOL_RESULT run_cmd:\n{combined}")
                 }
@@ -684,7 +769,10 @@ fn execute_tool(cfg: &AgentConfig, tool: ParsedTool, telem: &mut Telemetry) -> S
             }
         }
         ParsedTool::PatchFile { path, diff } => {
-            if !confirm_action(cfg, &format!("patch_file {path} ({} diff bytes)", diff.len())) {
+            if !confirm_action(
+                cfg,
+                &format!("patch_file {path} ({} diff bytes)", diff.len()),
+            ) {
                 return "TOOL_DENIED: user declined file patch".to_string();
             }
             let original = match fs::read_to_string(&path) {
@@ -726,7 +814,7 @@ fn render_hud(cfg: &AgentConfig, telem: &Telemetry) {
         if telem.last_shadow_ref.is_empty() {
             "none"
         } else {
-            &telem.last_shadow_ref
+            short_ref(&telem.last_shadow_ref)
         },
         telem.last_wal_ts
     );
@@ -821,7 +909,8 @@ fn build_provider_target(kind_str: &str) -> Option<ProviderTarget> {
                 name: "local".to_string(),
                 backend: BackendKind::OpenAiCompat,
                 endpoint,
-                api_key: env::var("OPENAI_API_KEY").unwrap_or_default(),
+                // Its own key: OPENAI_API_KEY must never go to a local or self-hosted endpoint.
+                api_key: env::var("HT_AGENT_LOCAL_API_KEY").unwrap_or_default(),
                 model,
             })
         }
@@ -834,18 +923,30 @@ fn load_config() -> Result<AgentConfig, String> {
     let auto_approve = args.iter().any(|a| a == "--yes" || a == "-y");
 
     let primary_name = env::var("HT_AGENT_BACKEND").unwrap_or_else(|_| "anthropic".to_string());
-    let chain_spec = env::var("HT_AGENT_FAILOVER").unwrap_or_else(|_| match primary_name.as_str() {
-        "openai" => "openai,anthropic,local".to_string(),
-        "local" | "ollama" => "local,anthropic,openai".to_string(),
-        _ => "anthropic,openai,local".to_string(),
-    });
+    let chain_spec =
+        env::var("HT_AGENT_FAILOVER").unwrap_or_else(|_| match primary_name.as_str() {
+            "openai" => "openai,anthropic,local".to_string(),
+            "local" | "ollama" => "local,anthropic,openai".to_string(),
+            _ => "anthropic,openai,local".to_string(),
+        });
 
     let mut providers: Vec<ProviderTarget> = Vec::new();
-    for item in chain_spec.split(',') {
-        if let Some(target) = build_provider_target(item) {
-            if !providers.iter().any(|p| p.name == target.name) {
-                providers.push(target);
+    for item in chain_spec
+        .split(',')
+        .map(str::trim)
+        .filter(|i| !i.is_empty())
+    {
+        match build_provider_target(item) {
+            Some(target) => {
+                if !providers.iter().any(|p| p.name == target.name) {
+                    providers.push(target);
+                }
             }
+            // Say so: a misspelt name would otherwise leave a provider out without a word.
+            None if PROVIDER_NAMES.contains(&item.to_ascii_lowercase().as_str()) => {
+                eprintln!("note: skipping '{item}' in the failover chain: its API key is not set");
+            }
+            None => eprintln!("warning: unknown provider '{item}' in HT_AGENT_FAILOVER"),
         }
     }
 
@@ -871,60 +972,44 @@ fn run_agent_turn(
     telem: &mut Telemetry,
     prompt: String,
 ) -> Result<String, String> {
-    let _ = append_wal(&cfg.wal_path, "user", &prompt);
-    history.push(WalEntry {
-        ts: now_secs(),
-        role: "user".to_string(),
-        content: prompt,
-    });
+    journal(cfg, history, "user", prompt);
 
-    loop {
+    for _ in 0..=MAX_TOOL_STEPS {
         telem.turns += 1;
         render_hud(cfg, telem);
         let reply = call_model_with_failover(cfg, history, telem)?;
-        let _ = append_wal(&cfg.wal_path, "assistant", &reply);
-        history.push(WalEntry {
-            ts: now_secs(),
-            role: "assistant".to_string(),
-            content: reply.clone(),
-        });
+        journal(cfg, history, "assistant", reply.clone());
 
-        if let Some(tool) = parse_tool_directive(&reply) {
-            let tool_out = execute_tool(cfg, tool, telem);
-            let _ = append_wal(&cfg.wal_path, "user", &tool_out);
-            history.push(WalEntry {
-                ts: now_secs(),
-                role: "user".to_string(),
-                content: tool_out,
-            });
-            continue;
-        }
-
-        render_hud(cfg, telem);
-        return Ok(reply);
+        let Some(tool) = parse_tool_directive(&reply) else {
+            render_hud(cfg, telem);
+            return Ok(reply);
+        };
+        let tool_out = execute_tool(cfg, tool, telem);
+        journal(cfg, history, "user", tool_out);
     }
+    Err(format!(
+        "stopped after {MAX_TOOL_STEPS} tool steps for one prompt; send another prompt to go on"
+    ))
 }
 
 fn run_repl(cfg: &mut AgentConfig, history: &mut Vec<WalEntry>, telem: &mut Telemetry) {
     render_hud(cfg, telem);
     eprintln!(
-        "ht-agent REPL ready (WAL entries: {}). Commands: /status, /reset, /help, /exit",
+        "ht-agent REPL ready (WAL entries: {}). Commands: /status, /undo, /reset, /help, /exit",
         history.len()
     );
-
-    let stdin = io::stdin();
-    let mut lines = stdin.lock().lines();
 
     loop {
         eprint!("\x1b[1;36mht>\x1b[0m ");
         let _ = io::stderr().flush();
 
-        let Some(next_line) = lines.next() else {
-            break;
-        };
-        let Ok(line) = next_line else {
-            break;
-        };
+        // One line at a time, without holding the lock: confirm_action reads stdin as well, and
+        // a lock held here made the first approval prompt hang for good.
+        let mut line = String::new();
+        match io::stdin().read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -934,7 +1019,8 @@ fn run_repl(cfg: &mut AgentConfig, history: &mut Vec<WalEntry>, telem: &mut Tele
             "/exit" | "/quit" => break,
             "/help" => {
                 eprintln!("  /status  — print active provider, failover chain, and telemetry");
-                eprintln!("  /reset   — clear .ht-agent/session.wal and in-memory history");
+                eprintln!("  /undo    — put tracked files back as before the last write or patch");
+                eprintln!("  /reset   — archive .ht-agent/session.wal and start a new session");
                 eprintln!("  /help    — show this command list");
                 eprintln!("  /exit    — leave the REPL");
             }
@@ -951,9 +1037,35 @@ fn run_repl(cfg: &mut AgentConfig, history: &mut Vec<WalEntry>, telem: &mut Tele
                     telem.failovers
                 );
             }
+            "/undo" => {
+                let target = telem.last_shadow_ref.clone();
+                let short = short_ref(&target).to_string();
+                if !confirm_action(cfg, &format!("restore tracked files from snapshot {short}")) {
+                    eprintln!("  /undo cancelled");
+                    continue;
+                }
+                match restore_git_shadow_snapshot(&target) {
+                    Ok(pre_undo) => {
+                        let note = format!(
+                            "[REPL /undo] tracked files restored from git shadow {target} (state before the undo: {pre_undo})"
+                        );
+                        journal(cfg, history, "user", note);
+                        telem.last_shadow_ref = pre_undo;
+                        telem.status = "RESTORED";
+                        render_hud(cfg, telem);
+                        eprintln!("  restored {short}; files the agent created are left in place");
+                    }
+                    Err(err) => eprintln!("  /undo failed: {err}"),
+                }
+            }
             "/reset" => {
-                if cfg.wal_path.exists() {
-                    let _ = fs::remove_file(&cfg.wal_path);
+                match rotate_wal_archive(&cfg.wal_path) {
+                    Ok(Some(archived)) => eprintln!("  archived {}", archived.display()),
+                    Ok(None) => {}
+                    Err(err) => {
+                        eprintln!("  /reset failed, session kept: {err}");
+                        continue;
+                    }
                 }
                 history.clear();
                 telem.turns = 0;
@@ -961,7 +1073,7 @@ fn run_repl(cfg: &mut AgentConfig, history: &mut Vec<WalEntry>, telem: &mut Tele
                 telem.failovers = 0;
                 telem.tool_calls = 0;
                 telem.status = "READY";
-                eprintln!("  WAL cleared.");
+                eprintln!("  new session started");
             }
             _ => match run_agent_turn(cfg, history, telem, trimmed.to_string()) {
                 Ok(reply) => println!("{reply}"),
@@ -1084,7 +1196,10 @@ fn run_qec_sim_cli(args: &[String]) {
 
 fn main() {
     let cli_args: Vec<String> = env::args().collect();
-    if cli_args.iter().any(|a| a == "--qec-sim" || a == "--qec-sweep" || a == "--qec-flight-out") {
+    if cli_args
+        .iter()
+        .any(|a| a == "--qec-sim" || a == "--qec-sweep" || a == "--qec-flight-out")
+    {
         run_qec_sim_cli(&cli_args);
         return;
     }
@@ -1158,7 +1273,7 @@ mod tests {
         match parse_tool_directive(write_msg) {
             Some(ParsedTool::WriteFile { path, content }) => {
                 assert_eq!(path, "foo/bar.rs");
-                assert_eq!(content, "fn main() {}");
+                assert_eq!(content, "fn main() {}\n");
             }
             _ => panic!("failed to parse write_file directive"),
         }
@@ -1174,9 +1289,96 @@ mod tests {
     }
 
     #[test]
+    fn tool_directives_without_an_argument_or_fence_are_not_tools() {
+        for reply in [
+            "TOOL: read_file \nfoo",
+            "TOOL: run_cmd \n",
+            "TOOL: write_file \n<<<CONTENT\nx\nCONTENT>>>",
+            "TOOL: write_file a.txt\nno fence\nCONTENT>>>",
+            "TOOL: write_file a.txt\n<<<CONTENT\nunterminated",
+            "TOOL: write_file a.txt\n<<<CONTENT\nx CONTENT>>>",
+            "TOOL: patch_file a.txt\n<<<CONTENT\nx\nCONTENT>>>",
+        ] {
+            assert!(parse_tool_directive(reply).is_none(), "{reply:?}");
+        }
+    }
+
+    #[test]
+    fn written_files_end_in_a_newline_and_empty_or_windows_bodies_work() {
+        let body = |reply: &str| match parse_tool_directive(reply) {
+            Some(ParsedTool::WriteFile { content, .. }) => content,
+            _ => panic!("not a write_file: {reply:?}"),
+        };
+        assert_eq!(
+            body("TOOL: write_file a.rs\n<<<CONTENT\nfn main() {}\nCONTENT>>>"),
+            "fn main() {}\n"
+        );
+        assert_eq!(
+            body("TOOL: write_file empty.txt\n<<<CONTENT\nCONTENT>>>"),
+            ""
+        );
+        assert_eq!(
+            body("TOOL: write_file a.txt\r\n<<<CONTENT\r\nl1\r\nl2\r\nCONTENT>>>"),
+            "l1\nl2\n"
+        );
+    }
+
+    #[test]
+    fn json_extractor_joins_surrogate_pairs() {
+        let raw = r#"{"content":"ok \ud83d\ude80 \u00e9 \ud800x"}"#;
+        assert_eq!(
+            extract_json_string_field(raw, "content").as_deref(),
+            Some("ok \u{1F680} \u{e9} \u{FFFD}x")
+        );
+    }
+
+    #[test]
+    fn the_local_model_never_gets_the_openai_key() {
+        // Only this test touches these variables.
+        env::set_var("OPENAI_API_KEY", "sk-test-not-for-local");
+        env::set_var(
+            "HT_AGENT_LOCAL_ENDPOINT",
+            "http://192.0.2.1:8080/v1/chat/completions",
+        );
+        let local = build_provider_target("local").expect("local needs no key");
+        env::remove_var("OPENAI_API_KEY");
+        env::remove_var("HT_AGENT_LOCAL_ENDPOINT");
+        assert_eq!(
+            local.api_key, "",
+            "OPENAI_API_KEY would go to {}",
+            local.endpoint
+        );
+    }
+
+    #[test]
+    fn only_full_hex_refs_are_restorable() {
+        assert!(is_restorable_shadow_ref(
+            "0123456789abcdef0123456789abcdef01234567"
+        ));
+        for bad in ["", "no-git", "clean-tree", "abc", "HEAD", "-- :/"] {
+            assert!(!is_restorable_shadow_ref(bad), "{bad}");
+        }
+        assert_eq!(short_ref("0123456789abcdef"), "0123456789ab");
+        assert_eq!(short_ref("no-git"), "no-git");
+    }
+
+    #[test]
+    fn reset_archives_the_wal_instead_of_deleting_it() {
+        let dir = env::temp_dir().join(format!("ht-agent-test-{}", std::process::id()));
+        let wal = dir.join("session.wal");
+        append_wal(&wal, "user", "keep me").unwrap();
+        let archived = rotate_wal_archive(&wal).unwrap().expect("archived");
+        assert!(!wal.exists());
+        assert_eq!(load_wal(&archived).unwrap()[0].content, "keep me");
+        assert_eq!(rotate_wal_archive(&wal).unwrap(), None);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn applies_unified_diff_hunk() {
         let before = "alpha\nbeta\ngamma\n";
-        let diff = "--- a/file.txt\n+++ b/file.txt\n@@ -1,3 +1,3 @@\n alpha\n-beta\n+BETA\n gamma\n";
+        let diff =
+            "--- a/file.txt\n+++ b/file.txt\n@@ -1,3 +1,3 @@\n alpha\n-beta\n+BETA\n gamma\n";
         let after = apply_unified_diff(before, diff).expect("patch should apply");
         assert_eq!(after, "alpha\nBETA\ngamma\n");
     }
