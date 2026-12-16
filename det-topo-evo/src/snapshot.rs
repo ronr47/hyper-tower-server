@@ -157,7 +157,7 @@ mod tests {
         Snapshot {
             run_id: n ^ 1, generation: n, score: -(n as i64), ceiling: n as i64 + 2,
             graph_hash: !n, seed: n ^ 3, nodes: n + 4, edges: n + 5, max_edges: n + 6,
-            candidates: n + 7, state: if n % 2 == 0 { RunState::Running } else { RunState::Paused },
+            candidates: n + 7, state: if n.is_multiple_of(2) { RunState::Running } else { RunState::Paused },
             rules: n + 8,
         }
     }
