@@ -56,6 +56,7 @@ struct Telemetry {
     last_latency_ms: u64,
     last_shadow_ref: String,
     status: &'static str,
+    last_wal_ts: u64,
 }
 
 fn now_secs() -> u64 {
@@ -713,7 +714,7 @@ fn render_hud(cfg: &AgentConfig, telem: &Telemetry) {
     }
     let active = cfg.active();
     eprintln!(
-        "\x1b[1mHT-AGENT // {} [{}]\x1b[0m  STATE={:<8}  TURNS={}  TOOLS={}  RETRIES={}  FAILOVERS={}  LAT={}ms  SHADOW={}",
+        "\x1b[1mHT-AGENT // {} [{}]\x1b[0m  STATE={:<8}  TURNS={}  TOOLS={}  RETRIES={}  FAILOVERS={}  LAT={}ms  SHADOW={}  WAL_TS={}",
         active.model,
         active.name,
         telem.status,
@@ -726,7 +727,8 @@ fn render_hud(cfg: &AgentConfig, telem: &Telemetry) {
             "none"
         } else {
             &telem.last_shadow_ref
-        }
+        },
+        telem.last_wal_ts
     );
 }
 
@@ -1096,8 +1098,10 @@ fn main() {
     };
 
     let mut history = load_wal(&cfg.wal_path).unwrap_or_default();
+    let last_wal_ts = history.last().map(|e| e.ts).unwrap_or(0);
     let mut telem = Telemetry {
         turns: history.len() as u32,
+        last_wal_ts,
         last_shadow_ref: create_git_shadow_snapshot(),
         status: "READY",
         ..Default::default()
