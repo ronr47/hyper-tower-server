@@ -31,3 +31,9 @@ sandboxes/*/target/
 native_high_performance/native_high_performance
 .ht-agent/*.wal
 .ht-agent/
+
+# Local FFI / TUI binaries
+/topo_ffi_check
+/topo_pinhole_consumer
+/topology_tui_engine
+/libtopology_tui.a
