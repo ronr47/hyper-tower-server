@@ -72,7 +72,7 @@ fn valid_id(id: &Value) -> bool {
 }
 
 impl Proxy {
-    fn from_client(&mut self, line: &[u8]) -> Out {
+    fn on_client_line(&mut self, line: &[u8]) -> Out {
         let Ok(Value::Object(m)) = serde_json::from_slice::<Value>(line) else {
             return Out::Client(error(&Value::Null, "message is not a single JSON-RPC object"));
         };
@@ -181,7 +181,7 @@ impl Proxy {
         ["ping", "roots/list"].contains(&method) || self.gate.policy.server_requests.iter().any(|m| m == method)
     }
 
-    fn from_server(&mut self, line: &[u8]) -> Out {
+    fn on_server_line(&mut self, line: &[u8]) -> Out {
         let Ok(Value::Object(mut m)) = serde_json::from_slice::<Value>(line) else {
             eprintln!("portcullis: dropped non-protocol output from server ({} bytes)", line.len());
             return Out::Nothing;
@@ -347,7 +347,7 @@ fn pump_server(stdout: impl Read, proxy: &Mutex<Proxy>, tx: &SyncSender<ToServer
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        let out = lock(proxy).from_server(&line);
+        let out = lock(proxy).on_server_line(&line);
         match out {
             Out::Client(v) => to_client(&v),
             // try_send: blocking here while the server blocks on stdout would deadlock.
@@ -426,7 +426,7 @@ pub fn run(gate: Gate, command: &[String]) -> Res<i32> {
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        let out = lock(&proxy).from_client(&line);
+        let out = lock(&proxy).on_client_line(&line);
         match out {
             Out::Server(v) => {
                 if tx.send(ToServer::Line(canonical(&v))).is_err() {
@@ -482,12 +482,12 @@ mod tests {
         std::fs::remove_dir_all(&p.gate.store.dir).unwrap();
     }
 
-    fn from_client(p: &mut Proxy, v: Value) -> Out {
-        p.from_client(v.to_string().as_bytes())
+    fn on_client_line(p: &mut Proxy, v: Value) -> Out {
+        p.on_client_line(v.to_string().as_bytes())
     }
 
-    fn from_server(p: &mut Proxy, v: Value) -> Out {
-        p.from_server(v.to_string().as_bytes())
+    fn on_server_line(p: &mut Proxy, v: Value) -> Out {
+        p.on_server_line(v.to_string().as_bytes())
     }
 
     fn call(id: Value, tool: &str) -> Value {
@@ -506,10 +506,10 @@ mod tests {
     fn only_notifications_may_lack_an_id() {
         let mut p = proxy("px-note");
         for method in ["tools/call", "ping", "resources/read", "Notifications/x"] {
-            let out = from_client(&mut p, json!({"jsonrpc": "2.0", "method": method, "params": {"name": "a"}}));
+            let out = on_client_line(&mut p, json!({"jsonrpc": "2.0", "method": method, "params": {"name": "a"}}));
             assert!(matches!(out, Out::Nothing), "{method}");
         }
-        let out = from_client(&mut p, json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+        let out = on_client_line(&mut p, json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
         assert!(matches!(out, Out::Server(_)));
         done(p);
     }
@@ -517,12 +517,12 @@ mod tests {
     #[test]
     fn refused_calls_are_not_left_in_flight() {
         let mut p = proxy("px-flight");
-        let r = client(from_client(&mut p, call(json!(1), "b")));
+        let r = client(on_client_line(&mut p, call(json!(1), "b")));
         assert_eq!(r["result"]["isError"], true);
-        assert!(matches!(from_client(&mut p, call(json!(1), "a")), Out::Server(_)));
-        assert!(client(from_client(&mut p, call(json!(1), "a")))["error"].is_object());
+        assert!(matches!(on_client_line(&mut p, call(json!(1), "a")), Out::Server(_)));
+        assert!(client(on_client_line(&mut p, call(json!(1), "a")))["error"].is_object());
         // 1 and "1" are different ids.
-        assert!(matches!(from_client(&mut p, call(json!("1"), "a")), Out::Server(_)));
+        assert!(matches!(on_client_line(&mut p, call(json!("1"), "a")), Out::Server(_)));
         done(p);
     }
 
@@ -530,13 +530,13 @@ mod tests {
     fn each_request_gets_at_most_one_answer() {
         let mut p = proxy("px-once");
         let answer = json!({"jsonrpc": "2.0", "id": 1, "result": {"content": []}});
-        assert!(matches!(from_server(&mut p, answer.clone()), Out::Nothing));
-        from_client(&mut p, call(json!(1), "a"));
-        assert!(matches!(from_server(&mut p, answer.clone()), Out::Client(_)));
-        assert!(matches!(from_server(&mut p, answer.clone()), Out::Nothing));
-        from_client(&mut p, call(json!(1), "a"));
-        from_client(&mut p, json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}}));
-        assert!(matches!(from_server(&mut p, answer), Out::Nothing));
+        assert!(matches!(on_server_line(&mut p, answer.clone()), Out::Nothing));
+        on_client_line(&mut p, call(json!(1), "a"));
+        assert!(matches!(on_server_line(&mut p, answer.clone()), Out::Client(_)));
+        assert!(matches!(on_server_line(&mut p, answer.clone()), Out::Nothing));
+        on_client_line(&mut p, call(json!(1), "a"));
+        on_client_line(&mut p, json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}}));
+        assert!(matches!(on_server_line(&mut p, answer), Out::Nothing));
         done(p);
     }
 
@@ -552,14 +552,14 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            from_client(&mut p, call(json!(i), "a"));
+            on_client_line(&mut p, call(json!(i), "a"));
             let mut m = json!({"jsonrpc": "2.0", "id": i});
             m.as_object_mut().unwrap().extend(body.as_object().unwrap().clone());
-            let r = client(from_server(&mut p, m));
+            let r = client(on_server_line(&mut p, m));
             assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains("[invalid_response]"), "{r}");
         }
         for junk in [&b"not json"[..], b"[]", b"\xff", b""] {
-            assert!(matches!(p.from_server(junk), Out::Nothing));
+            assert!(matches!(p.on_server_line(junk), Out::Nothing));
         }
         done(p);
     }

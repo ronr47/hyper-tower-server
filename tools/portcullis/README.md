@@ -82,6 +82,21 @@ Known limits:
 - **Log altered or key missing:** calls are refused. Move the state directory aside as evidence
   and start again; tools are then pinned afresh.
 
+## Measured cost
+
+Measured 2026-12-18 on one Linux laptop (ext4) with the official MCP TypeScript SDK client
+(1.32.2) and `@modelcontextprotocol/server-filesystem` (2.4.3): 1,000 `read_text_file` calls
+after 100 warm-up calls.
+
+| | p50 | p90 | p99 |
+|---|---|---|---|
+| Direct | 0.20 ms | 0.55 ms | 1.04 ms |
+| Through Portcullis | 15.1 ms | 21.0 ms | 30.4 ms |
+
+Each call writes two audit records and waits for the disk to confirm both. That is the
+probable cause, but it has not been profiled. Model calls usually take seconds, so this is
+small next to them, but a chatty agent will notice it.
+
 ## Tests
 
 ```sh

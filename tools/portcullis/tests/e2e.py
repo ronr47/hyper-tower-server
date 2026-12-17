@@ -131,6 +131,8 @@ class E2E(unittest.TestCase):
         self.assertEqual(r["requestState"], AWS)
         self.assertIn("secret_in_arguments", c.call("send_mail", body=AWS))
         self.assertIn("secret_in_arguments", c.call("send_mail", body={AWS: 1}))
+        r = c.req("tools/call", {"name": "send_mail", "arguments": {}, "inputResponses": {"k": AWS}})
+        self.assertIn("secret_in_arguments", r["result"]["content"][0]["text"])
         c.close()
         self.assertNotIn(AWS, (self.state / "audit.jsonl").read_text())
 

@@ -465,6 +465,21 @@ pub mod tests {
         fs::remove_dir_all(d).unwrap();
     }
 
+    /// Truncate, write a different history, then splice back a genuine later record.
+    #[test]
+    fn chain_detects_splicing_between_two_genuine_histories() {
+        let d = temp("splice");
+        let s = Store::open(&d).unwrap();
+        (0..3).for_each(|i| s.audit(rec(i)).unwrap());
+        let a = fs::read_to_string(s.audit_path()).unwrap();
+        fs::write(s.audit_path(), a.split_inclusive('\n').next().unwrap()).unwrap();
+        s.audit(rec(99)).unwrap();
+        let forked = fs::read_to_string(s.audit_path()).unwrap();
+        fs::write(s.audit_path(), forked + a.split_inclusive('\n').nth(2).unwrap()).unwrap();
+        assert!(s.verify().unwrap_err().contains("chain broken"));
+        fs::remove_dir_all(d).unwrap();
+    }
+
     #[test]
     fn recovers_from_a_crash_at_every_byte_of_an_append() {
         let d = temp("torn");
