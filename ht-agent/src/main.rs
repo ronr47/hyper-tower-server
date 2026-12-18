@@ -780,19 +780,22 @@ fn execute_tool(cfg: &AgentConfig, tool: ParsedTool, telem: &mut Telemetry) -> S
             if !confirm_action(cfg, &format!("write {path}")) {
                 return "TOOL_DENIED: user declined file write".to_string();
             }
-            telem.last_shadow_ref = create_git_shadow_snapshot();
+            let snap = create_git_shadow_snapshot();
             if let Some(parent) = Path::new(&path).parent() {
                 let _ = fs::create_dir_all(parent);
             }
             match fs::write(&path, &content) {
                 Ok(()) => {
+                    if is_full_hex_ref(&snap) {
+                        telem.prev_shadow_ref = telem.last_shadow_ref.clone();
+                        telem.last_shadow_ref = snap.clone();
+                    }
                     if io::stderr().is_terminal() {
-                        eprintln!("  └ wrote {}B (snap {})", content.len(), telem.last_shadow_ref);
+                        eprintln!("  └ wrote {}B (snap {})", content.len(), snap);
                     }
                     format!(
-                        "TOOL_RESULT write_file ({path}): wrote {} bytes (git shadow={})",
-                        content.len(),
-                        telem.last_shadow_ref
+                        "TOOL_RESULT write_file ({path}): wrote {} bytes (git shadow={snap})",
+                        content.len()
                     )
                 }
                 Err(e) => format!("TOOL_ERROR write_file ({path}): {e}"),
@@ -1044,6 +1047,24 @@ fn run_agent_turn(
 
         return Ok(reply);
     }
+}
+
+fn archive_wal(wal_path: &Path) -> Result<PathBuf, String> {
+    if !wal_path.exists() {
+        return Err("no session.wal to archive".to_string());
+    }
+    let parent = wal_path
+        .parent()
+        .unwrap_or_else(|| Path::new(".ht-agent"));
+    let ts = now_secs();
+    let mut candidate = parent.join(format!("session-{ts}.wal.bak"));
+    let mut suffix: u32 = 1;
+    while candidate.exists() {
+        candidate = parent.join(format!("session-{ts}.wal.bak.{suffix}"));
+        suffix = suffix.saturating_add(1);
+    }
+    fs::rename(wal_path, &candidate).map_err(|e| format!("wal archive failed: {e}"))?;
+    Ok(candidate)
 }
 
 fn run_repl(cfg: &mut AgentConfig, history: &mut Vec<WalEntry>, telem: &mut Telemetry) {
