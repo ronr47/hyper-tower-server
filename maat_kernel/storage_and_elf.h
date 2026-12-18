@@ -13,7 +13,8 @@ typedef enum {
     STATUS_ERR_HW_FAULT = -5,
     STATUS_ERR_CORRUPT = -6,
     STATUS_ERR_NOMEM = -7,
-    STATUS_ERR_MAP = -8
+    STATUS_ERR_MAP = -8,
+    STATUS_ERR_PERM = -9
 } StatusCode;
 
 /* ---- Bump arena (single-threaded) ---- */

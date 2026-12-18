@@ -11,6 +11,7 @@
 #include "storage_and_elf.h"
 #include "ipc_cap.h"
 #include "discovery.h"
+#include "vmm_wx.h"
 
 #define COM1             0x3F8u
 #define DEBUG_EXIT_PORT  0xF4u
@@ -157,6 +158,12 @@ static uint64_t read_cr0(void) {
     return v;
 }
 
+static uint64_t read_cr3(void) {
+    uint64_t v;
+    __asm__ __volatile__("mov %%cr3, %0" : "=r"(v));
+    return v;
+}
+
 static uint64_t read_cr2(void) {
     uint64_t v;
     __asm__ __volatile__("mov %%cr2, %0" : "=r"(v));
@@ -294,6 +301,107 @@ static void probe_exec(void *code) {
     void (*fn)(void) = (void (*)(void))(uintptr_t)code;
     fn();
     g_expect_exec_fault = 0;
+}
+
+/* ---------------- vmm_wx: live page mapping under the CPU's own checks ---------------- */
+#define VMM_POOL_FRAMES 8u
+static ALIGNED(4096) uint8_t g_vmm_frames[VMM_POOL_FRAMES][4096];
+static bool g_vmm_used[VMM_POOL_FRAMES];
+static unsigned g_vmm_live;
+
+/* The kernel image is loaded at its link address, so a BSS frame's physical
+ * address equals its virtual address. */
+static uint64_t vmm_pool_alloc(void *ctx) {
+    (void)ctx;
+    for (unsigned i = 0; i < VMM_POOL_FRAMES; i++) {
+        if (!g_vmm_used[i]) {
+            g_vmm_used[i] = true;
+            g_vmm_live++;
+            return (uint64_t)(uintptr_t)g_vmm_frames[i];
+        }
+    }
+    return 0;
+}
+
+static void vmm_pool_free(void *ctx, uint64_t pa) {
+    (void)ctx;
+    for (unsigned i = 0; i < VMM_POOL_FRAMES; i++) {
+        if (pa == (uint64_t)(uintptr_t)g_vmm_frames[i] && g_vmm_used[i]) {
+            g_vmm_used[i] = false;
+            g_vmm_live--;
+            return;
+        }
+    }
+}
+
+static void run_vmm_checks(void) {
+    const VmmSpace s = { read_cr3() & VMM_ADDR_MASK, HHDM_BASE, vmm_pool_alloc, vmm_pool_free,
+                         invlpg_addr, NULL };
+    const uint64_t base = 0xFFFFC00000010000ULL;   /* PML4[384]: unused by boot.asm */
+    uint64_t data_pa = vmm_pool_alloc(NULL);
+    uint64_t code_pa = vmm_pool_alloc(NULL);
+    volatile uint8_t *data_alias = (volatile uint8_t *)(uintptr_t)(HHDM_BASE + data_pa);
+    volatile uint8_t *code_alias = (volatile uint8_t *)(uintptr_t)(HHDM_BASE + code_pa);
+    code_alias[0] = 0xC3;   /* ret */
+
+    StatusCode rc = vmm_map_4k(&s, base, data_pa, VMM_PROT_W);
+    volatile uint32_t *data_va = (volatile uint32_t *)(uintptr_t)base;
+    if (rc == STATUS_OK) {
+        *data_va = 0x5A5AA5A5u;
+    }
+    check(rc == STATUS_OK && g_vmm_live == 5 && data_alias[0] == 0xA5 && data_alias[3] == 0x5A,
+          "vmm: RW page in fresh PML4 slot writes through to its frame");
+    check(vmm_map_4k(&s, base, code_pa, VMM_PROT_W) == STATUS_ERR_MAP,
+          "vmm: remapping a live page refused");
+    check(vmm_map_4k(&s, base + 0x5000, code_pa, VMM_PROT_W | VMM_PROT_X) == STATUS_ERR_PERM,
+          "vmm: W+X mapping refused");
+    check(vmm_map_4k(&s, 0x400000u, data_pa, VMM_PROT_W) == STATUS_ERR_MAP,
+          "vmm: mapping inside a boot 2 MiB page refused (no split)");
+
+    uint64_t before = g_pf_count;
+    rc = vmm_map_4k(&s, base + 0x1000, data_pa, VMM_PROT_R);
+    if (rc == STATUS_OK) {
+        probe_write((volatile uint8_t *)(uintptr_t)(base + 0x1000));
+    }
+    check(rc == STATUS_OK && g_pf_count == before + 1 &&
+          (g_last_pf_err & (PF_ERR_P | PF_ERR_W)) == (PF_ERR_P | PF_ERR_W),
+          "vmm: write to read-only mapping faults");
+
+    before = g_pf_count;
+    rc = vmm_map_4k(&s, base + 0x2000, code_pa, VMM_PROT_X);
+    if (rc == STATUS_OK) {
+        void (*fn)(void) = (void (*)(void))(uintptr_t)(base + 0x2000);
+        fn();
+    }
+    check(rc == STATUS_OK && g_pf_count == before,
+          "vmm: code runs from new RX page (no NX inherited from new tables)");
+
+    before = g_pf_count;
+    rc = vmm_map_4k(&s, base + 0x3000, code_pa, VMM_PROT_W);
+    if (rc == STATUS_OK) {
+        probe_exec((void *)(uintptr_t)(base + 0x3000));
+    }
+    check(rc == STATUS_OK && g_pf_count == before + 1 && (g_last_pf_err & PF_ERR_ID) != 0,
+          "vmm: executing the same bytes through an RW alias faults (NX)");
+
+    VmmInfo qi;
+    check(vmm_query(&s, (uint64_t)(uintptr_t)kernel_main, &qi) == STATUS_OK && qi.page_size == 4096u &&
+          qi.prot == VMM_PROT_X && qi.pa == (uint64_t)(uintptr_t)kernel_main,
+          "vmm: query of kernel text = 4 KiB, R-X, identity");
+    check(vmm_query(&s, HHDM_BASE + 0x200000u, &qi) == STATUS_OK && qi.page_size == 0x200000u &&
+          qi.prot == VMM_PROT_W && qi.pa == 0x200000u,
+          "vmm: query of direct map = 2 MiB, RW-, NX");
+
+    bool unmapped = true;
+    for (uint64_t off = 0; off < 0x4000u; off += 0x1000u) {
+        unmapped = unmapped && vmm_unmap_4k(&s, base + off, NULL) == STATUS_OK;
+    }
+    const volatile uint64_t *pml4 = (const volatile uint64_t *)(uintptr_t)(HHDM_BASE + s.pml4_pa);
+    check(unmapped && g_vmm_live == 2 && pml4[384] == 0 &&
+          vmm_query(&s, base, &qi) == STATUS_ERR_MAP,
+          "vmm: unmap frees every table it created, PML4 slot cleared");
+    vmm_pool_free(NULL, data_pa);
+    vmm_pool_free(NULL, code_pa);
 }
 
 /* ---------------- Runtime discovery: ACPI, PCI, GPT ---------------- */
@@ -581,6 +689,7 @@ void kernel_main(uint64_t magic, uint64_t info) {
           "supervisor receives message stamped with driver badge");
 
     run_discovery(magic, info);
+    run_vmm_checks();
 
     serial_puts("       page faults taken (all expected): ");
     serial_hex(g_pf_count);
