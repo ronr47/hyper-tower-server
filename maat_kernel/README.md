@@ -27,6 +27,7 @@ boot module (`-initrd` for mb1, `module2` for GRUB).
 | `discovery.c/.h` | runtime discovery: RSDP (MB2 tag 14/15 or BIOS scan), RSDT/XSDT → MADT/HPET/MCFG, PCI scan with BAR sizing, GPT parse |
 | `vmm_wx.c/.h` | 4 KiB map/unmap/query on the live page tables; W^X in the leaf, never widens shared entries, never replaces a mapping, frees only tables it created |
 | `pmm.c/.h` | 4 KiB frame allocator from the Multiboot 1/2 memory map; usable/free bitmaps, refuses reserved and double frees |
+| `ahci.c/.h` | polled AHCI driver: port discovery, IDENTIFY, LBA48 DMA read/write over scattered 4 KiB frames, error recovery |
 | `hw_spec.h` | packed hardware structs with static layout asserts, barriers, port I/O |
 | `libk.c` | `memset`/`memcpy`/`memmove`/`memcmp` (GCC may emit calls even when freestanding) |
 
@@ -90,10 +91,29 @@ boot module (`-initrd` for mb1, `module2` for GRUB).
   `STATUS_ERR_CORRUPT` for a double free and `STATUS_ERR_ARG` for an
   unaligned or untracked address; `pmm_vmm_alloc`/`pmm_vmm_free` plug it into
   `VmmSpace` and count rejected frees in `bad_frees`.
+* `pmm_alloc_contig`/`pmm_free_contig` hand out and return runs of
+  physically contiguous frames (lowest fit, nothing taken on failure; the
+  whole range is checked before a free changes anything).
 * In-kernel checks: map a PMM frame through `vmm_wx` with PMM-backed page
   tables, then allocate every usable frame, fill each with its own pattern,
   re-verify every pattern, re-run the ACPI checksums, the Multiboot parse and
   the GPT module parse, and free everything back.
+
+## SATA (`ahci`)
+
+* Registers go through accessors (UC MMIO in the kernel, a fake HBA in
+  `tests/ahci_test.c`). The first implemented port with DET=3, IPM=1 and an
+  ATA signature is used; engines are stopped before CLB/FB are programmed.
+* One PRDT entry per 4 KiB frame, so buffers never need contiguous memory;
+  up to 16 frames (64 KiB) per command. Frames above 4 GiB are refused unless
+  CAP.S64A is set.
+* IDENTIFY gives the disk size; a transfer past the end is refused before it
+  reaches the device. A task-file or HBA error, a hang, or a short PRDBC is
+  reported, and the port is restarted so the next command can run.
+* q35 boot: the ABAR is mapped UC+NX through `vmm_wx`, bus mastering is
+  enabled, the whole SATA disk is read into PMM frames (mapped contiguously),
+  compared byte for byte with the GPT boot module and parsed as GPT; a
+  pattern is written into partition 2, read back, and the sectors restored.
 
 ## Known limits
 
@@ -101,8 +121,8 @@ boot module (`-initrd` for mb1, `module2` for GRUB).
   and a split physical/virtual link.
 * 2 MiB–4 GiB is mapped write-back, including MMIO holes; device drivers must
   remap MMIO as UC before use.
-* No AHCI/NVMe driver yet: discovery finds the controllers, but GPT is parsed
-  from a boot module, not read from the drive.
+* No NVMe driver yet. AHCI is polled, single-slot, 512-byte sectors only,
+  and its timeouts count register polls, not wall time.
 * PCI scan uses legacy port I/O only; the ECAM base is reported but not used.
 * The PMM tracks frames below 4 GiB only (the extent of the direct map),
   is single-CPU with no locking, and has no contiguous multi-frame

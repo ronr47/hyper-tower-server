@@ -223,6 +223,45 @@ static void test_vmm_backed_by_pmm(void) {
     CHECK(p.bad_frees == 3 && p.free_count == 1);
 }
 
+static void test_contig(void) {
+    const PmmRegion r[] = { { MiB, 7 * MiB, AVAIL }, { 0x300000, 0x10000, RESV } };
+    const PmmSpan s[] = { { MiB, 0x123456 }, { 0x200000, 0x210000 } };
+    Pmm p;
+    PmmConfig c = cfg(r, 2, s, 2, ARENA);
+    CHECK(pmm_init(&p, &c) == STATUS_OK && p.bitmap_pa == 0x124000);
+    uint64_t total = p.free_count;
+    CHECK(pmm_alloc_contig(&p, 0) == 0 && pmm_alloc_contig(&p, total + 1) == 0 &&
+          pmm_alloc_contig(NULL, 1) == 0);
+
+    /* Free runs: [0x125, 0x200), [0x210, 0x300), [0x310, 0x800) frames. */
+    CHECK(pmm_alloc_contig(&p, 16) == 0x125000 && p.free_count == total - 16);
+    CHECK(pmm_alloc_contig(&p, 0xC0) == 0x135000);           /* crosses several bitmap words */
+    CHECK(pmm_alloc_contig(&p, 0x20) == 0x210000);           /* 0xB left before the module: skipped */
+    CHECK(pmm_alloc_contig(&p, 0x4F0) == 0x310000);          /* exactly the last run */
+    CHECK(pmm_alloc_contig(&p, 0xD1) == 0);                  /* 0xD0 left in [0x230, 0x300) */
+    CHECK(p.free_count == 0xB + 0xD0);
+    CHECK(pmm_alloc_contig(&p, 0xD0) == 0x230000 && pmm_alloc_contig(&p, 0xB) == 0x1F5000 &&
+          p.free_count == 0);
+
+    /* Free every other frame of the first run: plenty free, no pair adjacent. */
+    for (uint64_t pa = 0x125000; pa < 0x135000; pa += 0x2000) {
+        CHECK(pmm_free(&p, pa) == STATUS_OK);
+    }
+    CHECK(p.free_count == 8 && pmm_alloc_contig(&p, 2) == 0 && p.free_count == 8);
+    CHECK(pmm_alloc_contig(&p, 1) == 0x125000);
+
+    /* pmm_free_contig validates the whole range before changing anything. */
+    CHECK(pmm_free_contig(&p, 0x2F8000, 0x10) == STATUS_ERR_PERM && p.free_count == 7);   /* hits the hole */
+    CHECK(pmm_free_contig(&p, 0x125000, 4) == STATUS_ERR_CORRUPT && p.free_count == 7);   /* 0x127 is free */
+    CHECK(pmm_free_contig(&p, 0x135001, 1) == STATUS_ERR_ARG);
+    CHECK(pmm_free_contig(&p, 0x135000, 0) == STATUS_ERR_ARG);
+    CHECK(pmm_free_contig(&p, 0x7FF000, 2) == STATUS_ERR_ARG);
+    CHECK(pmm_free_contig(&p, 0x135000, UINT64_MAX) == STATUS_ERR_ARG);
+    CHECK(pmm_free_contig(&p, 0x135000, 0xC0) == STATUS_OK && p.free_count == 7 + 0xC0);
+    CHECK(pmm_free_contig(&p, 0x135000, 0xC0) == STATUS_ERR_CORRUPT);
+    CHECK(pmm_alloc_contig(&p, 0xC0) == 0x135000);           /* the same run comes back */
+}
+
 /* ---------------- Multiboot memory maps ---------------- */
 static uint8_t g_mb[64 * 1024];
 
@@ -411,6 +450,7 @@ int main(void) {
     test_layout_alloc_free();
     test_overlaps_and_placement();
     test_vmm_backed_by_pmm();
+    test_contig();
     test_mb1();
     test_mb2();
     free(g_arena);

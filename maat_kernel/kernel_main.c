@@ -13,6 +13,7 @@
 #include "discovery.h"
 #include "vmm_wx.h"
 #include "pmm.h"
+#include "ahci.h"
 
 #define COM1             0x3F8u
 #define DEBUG_EXIT_PORT  0xF4u
@@ -462,6 +463,8 @@ static bool find_boot_module(const DiscPhysView *v, uint64_t magic, uint64_t inf
 }
 
 static uint64_t g_rsdp;   /* kept for the PMM checks */
+static DiscPciFunc g_ahci_fn;   /* first AHCI controller found by the PCI scan */
+static bool g_have_ahci;
 
 static void run_discovery(uint64_t magic, uint64_t info) {
     /* Window over the direct map. Page 0 is unmapped there too, so the window
@@ -550,6 +553,10 @@ static void run_discovery(uint64_t magic, uint64_t info) {
         serial_hex(((uint32_t)f->vendor_id << 16) | f->device_id);
         serial_puts(" class=");
         serial_hex(((uint32_t)f->class_code << 16) | ((uint32_t)f->subclass << 8) | f->prog_if);
+        if (f->storage_kind == DISC_STORAGE_AHCI && !g_have_ahci) {
+            g_ahci_fn = *f;
+            g_have_ahci = true;
+        }
         if (f->storage_kind != DISC_STORAGE_NONE) {
             serial_puts(f->storage_kind == DISC_STORAGE_NVME ? " DISC_NVMe" : " DISC_AHCI");
             serial_puts(" bar=");
@@ -712,6 +719,158 @@ static void run_pmm_checks(uint64_t magic, uint64_t info) {
     check(ok && g_pmm.free_count == free0, "PMM: all frames freed back");
 }
 
+/* ---------------- AHCI: read the SATA disk through DMA into PMM frames ---------------- */
+#define AHCI_ABAR_VA   0xFFFFC00000200000ULL   /* PML4[384], UC mapping of the ABAR */
+#define AHCI_DISK_VA   0xFFFFC00000400000ULL   /* whole-disk copy, PMM frames mapped contiguously */
+#define AHCI_DISK_MAX  1024u                   /* frames: disks up to 4 MiB are read whole */
+
+static uint32_t ahci_mmio_rd(void *ctx, uint32_t off) {
+    return *(volatile uint32_t *)(uintptr_t)((uint64_t)(uintptr_t)ctx + off);
+}
+static void ahci_mmio_wr(void *ctx, uint32_t off, uint32_t val) {
+    *(volatile uint32_t *)(uintptr_t)((uint64_t)(uintptr_t)ctx + off) = val;
+}
+
+static bool bytes_equal(const volatile uint8_t *a, const volatile uint8_t *b, uint64_t n) {
+    for (uint64_t i = 0; i < n; i++) {
+        if (a[i] != b[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static uint64_t g_disk_frames[AHCI_DISK_MAX];
+
+static void run_ahci_checks(uint64_t magic, uint64_t info) {
+    if (!g_have_ahci) {
+        serial_puts("       AHCI: no controller, skipped\n");
+        return;
+    }
+    const DiscPhysView v = { (const uint8_t *)(uintptr_t)(HHDM_BASE + 0x1000u), 0x1000u,
+                             (1ULL << 32) - 0x1000u };
+    const VmmSpace s = { read_cr3() & VMM_ADDR_MASK, HHDM_BASE, pmm_vmm_alloc, pmm_vmm_free,
+                         invlpg_addr, &g_pmm };
+    const uint64_t free0 = g_pmm.free_count;
+
+    /* Memory decode + bus mastering; status bits (RW1C) are written as 0. */
+    const DiscPciFunc *f = &g_ahci_fn;
+    uint32_t cmdreg = disc_pci_port_read32(NULL, f->bus, f->dev, f->fn, 0x04);
+    disc_pci_port_write32(NULL, f->bus, f->dev, f->fn, 0x04, (cmdreg & 0xFFFFu) | 0x6u);
+
+    /* ABAR mapped uncached and non-executable, not through the WB direct map. */
+    uint64_t abar_pages = (f->mmio_size + 4095u) / 4096u;
+    bool ok = abar_pages >= 1 && abar_pages <= 16;
+    uint64_t mapped_abar = 0;
+    for (; ok && mapped_abar < abar_pages; mapped_abar++) {
+        ok = vmm_map_4k(&s, AHCI_ABAR_VA + mapped_abar * 4096u, f->mmio_base + mapped_abar * 4096u,
+                        VMM_PROT_W | VMM_PROT_UC) == STATUS_OK;
+    }
+    if (!ok && mapped_abar) {
+        mapped_abar--;   /* the page that failed is not mapped */
+    }
+    VmmInfo qi;
+    check(ok && vmm_query(&s, AHCI_ABAR_VA, &qi) == STATUS_OK && qi.pa == f->mmio_base &&
+          qi.prot == (VMM_PROT_W | VMM_PROT_UC),
+          "AHCI: ABAR mapped UC+NX through vmm_wx with PMM page tables");
+
+    AhciPort port = { 0 };
+    port.regs = (AhciRegs){ ahci_mmio_rd, ahci_mmio_wr, (void *)(uintptr_t)AHCI_ABAR_VA };
+    port.hhdm = HHDM_BASE;
+    port.dma_pa = pmm_alloc(&g_pmm);
+    port.spin_limit = 50000000u;
+    uint64_t id_pa = pmm_alloc(&g_pmm), pat_pa = pmm_alloc(&g_pmm), rb_pa = pmm_alloc(&g_pmm);
+    StatusCode st = ok && port.dma_pa && id_pa && pat_pa && rb_pa
+                        ? ahci_find_port(&port.regs, &port.port) : STATUS_ERR_NOMEM;
+    if (st == STATUS_OK) {
+        st = ahci_port_start(&port);
+    }
+    if (st == STATUS_OK) {
+        st = ahci_identify(&port, id_pa);
+    }
+    check(st == STATUS_OK && port.sectors > 0, "AHCI: SATA port found, engines started, IDENTIFY ok");
+
+    /* Whole disk into PMM frames, 64 KiB per command, mapped contiguously. */
+    uint64_t nframes = (port.sectors * AHCI_SECTOR + 4095u) / 4096u;
+    uint64_t got = 0;
+    ok = st == STATUS_OK && nframes <= AHCI_DISK_MAX && (port.sectors % 8u) == 0;
+    for (; ok && got < nframes; got++) {
+        g_disk_frames[got] = pmm_alloc(&g_pmm);
+        ok = g_disk_frames[got] != 0 &&
+             vmm_map_4k(&s, AHCI_DISK_VA + got * 4096u, g_disk_frames[got], VMM_PROT_W) == STATUS_OK;
+        if (!ok && g_disk_frames[got]) {
+            (void)pmm_free(&g_pmm, g_disk_frames[got]);
+        }
+    }
+    if (!ok && got) {
+        got--;   /* the failing frame was released above */
+    }
+    for (uint64_t i = 0; ok && i < nframes; i += AHCI_MAX_PRDT) {
+        uint32_t n = (uint32_t)(nframes - i < AHCI_MAX_PRDT ? nframes - i : AHCI_MAX_PRDT);
+        ok = ahci_rw(&port, i * 8u, n * 8u, &g_disk_frames[i], n, false) == STATUS_OK;
+    }
+    check(ok, "AHCI: whole disk read by DMA into scattered PMM frames");
+
+    const volatile uint8_t *disk = (const volatile uint8_t *)(uintptr_t)AHCI_DISK_VA;
+    uint64_t disk_bytes = port.sectors * AHCI_SECTOR;
+    uint64_t ms = 0, me = 0;
+    const uint8_t *mod = find_boot_module(&v, magic, info, &ms, &me) ? disc_phys(&v, ms, me - ms) : NULL;
+    check(ok && mod && me - ms == disk_bytes && bytes_equal(disk, mod, disk_bytes),
+          "AHCI: disk contents equal the GPT boot module byte for byte");
+    static DiscGptInfo gpt;
+    st = ok ? disc_gpt_parse((const uint8_t *)(uintptr_t)AHCI_DISK_VA, disk_bytes, AHCI_SECTOR, &gpt)
+            : STATUS_ERR_ARG;
+    check(st == STATUS_OK && gpt.backup_ok && gpt.recorded >= 2,
+          "AHCI: GPT parsed from the disk (headers, CRCs, backup)");
+
+    /* Write a pattern into partition 2, read it back, restore the original. */
+    ok = st == STATUS_OK;
+    uint64_t lba = ok ? (gpt.parts[1].first_lba + 7u) & ~7ULL : 0;
+    ok = ok && lba + 8u <= gpt.parts[1].last_lba + 1u;
+    if (ok) {
+        volatile uint64_t *pat = (volatile uint64_t *)(uintptr_t)(HHDM_BASE + pat_pa);
+        for (unsigned i = 0; i < 512; i++) {
+            pat[i] = 0xA4C1D15C00000000ULL | i;
+        }
+        ok = ahci_rw(&port, lba, 8, &pat_pa, 1, true) == STATUS_OK &&
+             ahci_rw(&port, lba, 8, &rb_pa, 1, false) == STATUS_OK &&
+             bytes_equal((const volatile uint8_t *)(uintptr_t)(HHDM_BASE + rb_pa),
+                         (const volatile uint8_t *)pat, 4096u);
+        uint64_t orig = g_disk_frames[lba / 8u];
+        ok = ok && ahci_rw(&port, lba, 8, &orig, 1, true) == STATUS_OK &&
+             ahci_rw(&port, lba, 8, &rb_pa, 1, false) == STATUS_OK &&
+             bytes_equal((const volatile uint8_t *)(uintptr_t)(HHDM_BASE + rb_pa),
+                         disk + lba * AHCI_SECTOR, 4096u);
+    }
+    check(ok, "AHCI: write to partition 2 reads back, original sectors restored");
+    check(port.sectors == 0 || ahci_rw(&port, port.sectors, 1, &rb_pa, 1, false) == STATUS_ERR_OVERFLOW,
+          "AHCI: read past the end of the disk refused before reaching the device");
+
+    serial_puts("       AHCI_GPT port=");
+    serial_hex(port.port);
+    serial_puts(" sectors=");
+    serial_hex(port.sectors);
+    serial_puts(" partitions=");
+    serial_hex(st == STATUS_OK ? gpt.used_count : 0);
+    serial_puts("\n");
+
+    /* Tear down: stop the port, unmap, give every frame back. */
+    ok = !port.started || ahci_port_stop(&port) == STATUS_OK;
+    for (uint64_t i = 0; i < got; i++) {
+        ok = vmm_unmap_4k(&s, AHCI_DISK_VA + i * 4096u, NULL) == STATUS_OK &&
+             pmm_free(&g_pmm, g_disk_frames[i]) == STATUS_OK && ok;
+    }
+    for (uint64_t i = 0; i < mapped_abar; i++) {
+        ok = vmm_unmap_4k(&s, AHCI_ABAR_VA + i * 4096u, NULL) == STATUS_OK && ok;
+    }
+    const uint64_t singles[4] = { port.dma_pa, id_pa, pat_pa, rb_pa };
+    for (unsigned i = 0; i < 4; i++) {
+        ok = (singles[i] == 0 || pmm_free(&g_pmm, singles[i]) == STATUS_OK) && ok;
+    }
+    check(ok && g_pmm.free_count == free0 && g_pmm.bad_frees == 0,
+          "AHCI: port stopped, mappings removed, every frame back in the PMM");
+}
+
 /* ---------------- Entry ---------------- */
 void kernel_main(uint64_t magic, uint64_t info) {
     serial_init();
@@ -826,6 +985,7 @@ void kernel_main(uint64_t magic, uint64_t info) {
     run_discovery(magic, info);
     run_vmm_checks();
     run_pmm_checks(magic, info);
+    run_ahci_checks(magic, info);
 
     serial_puts("       page faults taken (all expected): ");
     serial_hex(g_pf_count);

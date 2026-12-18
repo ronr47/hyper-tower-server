@@ -73,6 +73,17 @@ StatusCode pmm_free(Pmm *p, uint64_t pa);
 
 bool pmm_is_usable(const Pmm *p, uint64_t pa);
 
+/* Lowest run of count physically contiguous free frames (for DMA rings and
+ * PRP lists), or 0 if no run that long exists, even when enough scattered
+ * frames are free. Nothing is taken on failure. */
+uint64_t pmm_alloc_contig(Pmm *p, uint64_t count);
+
+/* Frees [pa, pa + count frames). The whole range is checked first and nothing
+ * changes on error: STATUS_ERR_ARG (unaligned, zero, past the tracked range),
+ * STATUS_ERR_PERM (a reserved frame inside), STATUS_ERR_CORRUPT (a frame
+ * already free). */
+StatusCode pmm_free_contig(Pmm *p, uint64_t pa, uint64_t count);
+
 /* VmmSpace adapters: ctx is the Pmm. Rejected frees are counted in bad_frees. */
 uint64_t pmm_vmm_alloc(void *ctx);
 void pmm_vmm_free(void *ctx, uint64_t pa);

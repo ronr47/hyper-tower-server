@@ -205,6 +205,59 @@ StatusCode pmm_free(Pmm *p, uint64_t pa) {
     return STATUS_OK;
 }
 
+uint64_t pmm_alloc_contig(Pmm *p, uint64_t count) {
+    if (!p || !p->free || count == 0 || count > p->free_count) {
+        return 0;
+    }
+    uint64_t run = 0, start = 0;
+    for (uint64_t f = 0; f < p->nframes; f++) {
+        if ((f & 63u) == 0 && p->free[f >> 6] == 0) {
+            run = 0;
+            f += 63;               /* whole word taken: skip it */
+            continue;
+        }
+        if (!bit(p->free, f)) {
+            run = 0;
+            continue;
+        }
+        if (run++ == 0) {
+            start = f;
+        }
+        if (run == count) {
+            for (uint64_t k = start; k < start + count; k++) {
+                bit_clr(p->free, k);
+            }
+            p->free_count -= count;
+            return start * PMM_PAGE;
+        }
+    }
+    return 0;
+}
+
+StatusCode pmm_free_contig(Pmm *p, uint64_t pa, uint64_t count) {
+    if (!p || !p->free || count == 0 || (pa & (PMM_PAGE - 1u)) != 0 || pa / PMM_PAGE >= p->nframes ||
+        count > p->nframes - pa / PMM_PAGE) {
+        return STATUS_ERR_ARG;
+    }
+    uint64_t f0 = pa / PMM_PAGE;
+    for (uint64_t f = f0; f < f0 + count; f++) {
+        if (!bit(p->usable, f)) {
+            return STATUS_ERR_PERM;
+        }
+        if (bit(p->free, f)) {
+            return STATUS_ERR_CORRUPT;
+        }
+    }
+    for (uint64_t f = f0; f < f0 + count; f++) {
+        bit_set(p->free, f);
+    }
+    p->free_count += count;
+    if ((f0 >> 6) < p->hint) {
+        p->hint = f0 >> 6;
+    }
+    return STATUS_OK;
+}
+
 bool pmm_is_usable(const Pmm *p, uint64_t pa) {
     return p && p->usable && (pa & (PMM_PAGE - 1u)) == 0 && pa / PMM_PAGE < p->nframes &&
            bit(p->usable, pa / PMM_PAGE);

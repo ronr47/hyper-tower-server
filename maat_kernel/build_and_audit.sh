@@ -23,12 +23,13 @@ gcc "${CFLAGS[@]}" -c ipc_cap.c -o "$OUT/ipc_cap.o"
 gcc "${CFLAGS[@]}" -mgeneral-regs-only -c discovery.c -o "$OUT/discovery.o"
 gcc "${CFLAGS[@]}" -mgeneral-regs-only -c vmm_wx.c -o "$OUT/vmm_wx.o"
 gcc "${CFLAGS[@]}" -mgeneral-regs-only -c pmm.c -o "$OUT/pmm.o"
+gcc "${CFLAGS[@]}" -mgeneral-regs-only -c ahci.c -o "$OUT/ahci.o"
 gcc "${CFLAGS[@]}" -mgeneral-regs-only -c kernel_main.c -o "$OUT/kernel_main.o"
 gcc "${CFLAGS[@]}" -mgeneral-regs-only -fno-tree-loop-distribute-patterns -c libk.c -o "$OUT/libk.o"
 
 ld -nostdlib -static -z max-page-size=0x1000 -z noexecstack --fatal-warnings \
    -T linker.ld -o "$OUT/kernel.elf" \
-   "$OUT/boot.o" "$OUT/kernel_main.o" "$OUT/storage_and_elf.o" "$OUT/ipc_cap.o" "$OUT/discovery.o" "$OUT/vmm_wx.o" "$OUT/pmm.o" "$OUT/libk.o"
+   "$OUT/boot.o" "$OUT/kernel_main.o" "$OUT/storage_and_elf.o" "$OUT/ipc_cap.o" "$OUT/discovery.o" "$OUT/vmm_wx.o" "$OUT/pmm.o" "$OUT/ahci.o" "$OUT/libk.o"
 
 # QEMU's -kernel loader accepts Multiboot v1 only from a 32-bit ELF container.
 objcopy -I elf64-x86-64 -O elf32-i386 "$OUT/kernel.elf" "$OUT/kernel32.elf"

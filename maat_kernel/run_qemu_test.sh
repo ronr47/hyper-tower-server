@@ -16,6 +16,7 @@ TIMEOUT_S=120
 [ -f "$OUT/kernel.elf" ] || ./build_and_audit.sh >/dev/null
 tests/make_gpt_image.sh "$OUT/gpt.img"
 cp "$OUT/gpt.img" "$OUT/nvme.img"
+cp "$OUT/gpt.img" "$OUT/sata.img"   # q35 AHCI disk; the kernel writes to it and restores it
 NVME=(-drive "if=none,id=nv0,format=raw,file=$OUT/nvme.img" -device nvme,serial=maat0,drive=nv0)
 
 QEMU_COMMON=(-accel tcg -cpu max -m 256M -display none -no-reboot
@@ -53,8 +54,9 @@ if [ "$MODE" = mb1 ] || [ "$MODE" = all ]; then
 fi
 
 if [ "$MODE" = q35 ] || [ "$MODE" = all ]; then
-    run_case q35 "DISC_NVMe DISC_AHCI DISC_ECAM DISC_GPT" -machine q35 \
-        -kernel "$OUT/kernel32.elf" -initrd "$OUT/gpt.img" "${NVME[@]}" || status=1
+    run_case q35 "DISC_NVMe DISC_AHCI DISC_ECAM DISC_GPT AHCI_GPT" -machine q35 \
+        -kernel "$OUT/kernel32.elf" -initrd "$OUT/gpt.img" "${NVME[@]}" \
+        -drive "if=none,id=sata0,format=raw,file=$OUT/sata.img" -device ide-hd,drive=sata0,bus=ide.0 || status=1
 fi
 
 if [ "$MODE" = mb2 ] || [ "$MODE" = all ]; then
