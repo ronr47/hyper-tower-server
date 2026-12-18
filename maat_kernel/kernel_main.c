@@ -1,0 +1,418 @@
+/* kernel_main.c — Stage-1 boot self-test.
+ *
+ * Built with -mgeneral-regs-only: the exception handlers here use GCC's
+ * interrupt attribute, which saves only general registers, so nothing in this
+ * file (or reachable from a handler) may touch SSE/x87 state.
+ *
+ * Reports over COM1 and, under QEMU, exits through the isa-debug-exit device
+ * at port 0xF4: code 0x10 (QEMU status 33) = all checks passed, 0x11 (35) =
+ * a check failed or an unexpected exception was taken.
+ */
+#include "storage_and_elf.h"
+#include "ipc_cap.h"
+
+#define COM1             0x3F8u
+#define DEBUG_EXIT_PORT  0xF4u
+#define EXIT_PASS        0x10u
+#define EXIT_FAIL        0x11u
+#define HHDM_BASE        0xFFFF800000000000ULL
+
+#define MB1_BOOT_MAGIC   0x2BADB002u
+#define MB2_BOOT_MAGIC   0x36D76289u
+
+#define MSR_EFER         0xC0000080u
+#define EFER_LME         (1ULL << 8)
+#define EFER_LMA         (1ULL << 10)
+#define EFER_NXE         (1ULL << 11)
+#define CR0_PG           (1ULL << 31)
+#define CR0_WP           (1ULL << 16)
+#define CR0_EM           (1ULL << 2)
+#define CR4_PAE          (1ULL << 5)
+#define CR4_OSFXSR       (1ULL << 9)
+
+#define PF_ERR_P         (1ULL << 0)
+#define PF_ERR_W         (1ULL << 1)
+#define PF_ERR_ID        (1ULL << 4)
+
+typedef struct {
+    uint64_t rip;
+    uint64_t cs;
+    uint64_t rflags;
+    uint64_t rsp;
+    uint64_t ss;
+} InterruptFrame;
+
+typedef struct PACKED {
+    uint32_t reserved0;
+    uint64_t rsp[3];
+    uint64_t reserved1;
+    uint64_t ist[7];
+    uint64_t reserved2;
+    uint16_t reserved3;
+    uint16_t iopb_offset;
+} Tss64;
+STATIC_ASSERT(sizeof(Tss64) == 104, "Tss64 must be 104 bytes");
+
+typedef struct PACKED {
+    uint32_t flags;
+    uint32_t mem_lower;
+    uint32_t mem_upper;
+} Mb1InfoHead;
+
+typedef struct PACKED {
+    uint16_t limit;
+    uint64_t base;
+} DescriptorPtr;
+
+extern Tss64 tss64;
+extern uint8_t __text_start[];
+extern uint8_t __text_end[];
+extern uint8_t __rodata_start[];
+extern uint8_t __rodata_end[];
+extern uint8_t _kernel_end[];
+
+void kernel_main(uint64_t magic, uint64_t info);
+
+/* Recovery address for an expected fault; read and written by inline asm. */
+volatile uint64_t g_recover_rip;
+
+static volatile uint64_t g_pf_count;
+static volatile uint64_t g_last_pf_err;
+static volatile uint64_t g_last_pf_cr2;
+static volatile int g_expect_exec_fault;
+
+static ALIGNED(16) IdtEntry64 g_idt[256];
+static ALIGNED(16) uint8_t g_df_stack[8192];
+static unsigned g_failures;
+
+/* One `ret` instruction placed in .data, which is mapped NX. */
+static ALIGNED(16) uint8_t g_exec_probe[16] = { 0xC3 };
+static volatile uint32_t g_hhdm_sentinel = 0xC0FFEE11u;
+
+/* ---------------- Serial (COM1, 115200 8N1) ---------------- */
+static void serial_init(void) {
+    outb_port(COM1 + 1, 0x00); /* disable interrupts */
+    outb_port(COM1 + 3, 0x80); /* DLAB on */
+    outb_port(COM1 + 0, 0x01); /* divisor 1 = 115200 */
+    outb_port(COM1 + 1, 0x00);
+    outb_port(COM1 + 3, 0x03); /* 8N1, DLAB off */
+    outb_port(COM1 + 2, 0xC7); /* FIFO on, clear, 14-byte threshold */
+    outb_port(COM1 + 4, 0x03); /* DTR + RTS */
+}
+
+static void serial_putc(char c) {
+    for (uint32_t spin = 0; spin < 100000u; spin++) {
+        if (inb_port(COM1 + 5) & 0x20u) {
+            break;
+        }
+    }
+    outb_port(COM1, (uint8_t)c);
+}
+
+static void serial_puts(const char *s) {
+    while (*s) {
+        if (*s == '\n') {
+            serial_putc('\r');
+        }
+        serial_putc(*s++);
+    }
+}
+
+static void serial_hex(uint64_t v) {
+    static const char digits[] = "0123456789abcdef";
+    serial_puts("0x");
+    for (int shift = 60; shift >= 0; shift -= 4) {
+        serial_putc(digits[(v >> shift) & 0xFu]);
+    }
+}
+
+static void halt_forever(void) __attribute__((noreturn));
+static void halt_forever(void) {
+    for (;;) {
+        __asm__ __volatile__("cli; hlt");
+    }
+}
+
+static void qemu_exit(uint8_t code) __attribute__((noreturn));
+static void qemu_exit(uint8_t code) {
+    outb_port(DEBUG_EXIT_PORT, code);
+    halt_forever(); /* real hardware, or no debug-exit device */
+}
+
+static void check(bool ok, const char *name) {
+    serial_puts(ok ? "[PASS] " : "[FAIL] ");
+    serial_puts(name);
+    serial_puts("\n");
+    if (!ok) {
+        g_failures++;
+    }
+}
+
+/* ---------------- Control registers ---------------- */
+static uint64_t read_cr0(void) {
+    uint64_t v;
+    __asm__ __volatile__("mov %%cr0, %0" : "=r"(v));
+    return v;
+}
+
+static uint64_t read_cr2(void) {
+    uint64_t v;
+    __asm__ __volatile__("mov %%cr2, %0" : "=r"(v));
+    return v;
+}
+
+static uint64_t read_cr4(void) {
+    uint64_t v;
+    __asm__ __volatile__("mov %%cr4, %0" : "=r"(v));
+    return v;
+}
+
+static uint64_t rdmsr(uint32_t msr) {
+    uint32_t lo, hi;
+    __asm__ __volatile__("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
+    return ((uint64_t)hi << 32) | lo;
+}
+
+static uint16_t read_tr(void) {
+    uint16_t sel;
+    __asm__ __volatile__("str %0" : "=r"(sel));
+    return sel;
+}
+
+static uint32_t read_mxcsr(void) {
+    uint32_t v;
+    __asm__ __volatile__("stmxcsr %0" : "=m"(v));
+    return v;
+}
+
+/* ---------------- Exceptions ---------------- */
+static void fatal(const char *what, const InterruptFrame *f, uint64_t err) __attribute__((noreturn));
+static void fatal(const char *what, const InterruptFrame *f, uint64_t err) {
+    serial_puts("\n[FATAL] unexpected ");
+    serial_puts(what);
+    serial_puts(" rip=");
+    serial_hex(f->rip);
+    serial_puts(" err=");
+    serial_hex(err);
+    serial_puts(" cr2=");
+    serial_hex(read_cr2());
+    serial_puts("\n");
+    qemu_exit(EXIT_FAIL);
+}
+
+__attribute__((interrupt)) static void isr_page_fault(InterruptFrame *f, unsigned long err) {
+    uint64_t cr2 = read_cr2();
+    g_last_pf_err = err;
+    g_last_pf_cr2 = cr2;
+    g_pf_count = g_pf_count + 1;
+
+    /* GCC treats the interrupt frame like dead incoming arguments and drops
+     * plain stores to it, so frame edits must go through a volatile pointer. */
+    volatile InterruptFrame *vf = f;
+    if (g_recover_rip != 0) {
+        /* Expected data-access fault from a probe: resume at its label */
+        vf->rip = g_recover_rip;
+        g_recover_rip = 0;
+        return;
+    }
+    if (g_expect_exec_fault && cr2 == vf->rip) {
+        /* Expected instruction-fetch fault after a `call`: emulate `ret` */
+        g_expect_exec_fault = 0;
+        vf->rip = *(const uint64_t *)(uintptr_t)vf->rsp;
+        vf->rsp = vf->rsp + 8;
+        return;
+    }
+    fatal("#PF", f, err);
+}
+
+__attribute__((interrupt)) static void isr_double_fault(InterruptFrame *f, unsigned long err) {
+    fatal("#DF", f, err);
+}
+
+__attribute__((interrupt)) static void isr_exc_err(InterruptFrame *f, unsigned long err) {
+    fatal("exception (with error code)", f, err);
+}
+
+__attribute__((interrupt)) static void isr_exc_noerr(InterruptFrame *f) {
+    fatal("exception", f, 0);
+}
+
+static void idt_set(unsigned vec, void *handler, uint8_t ist) {
+    uint64_t addr = (uint64_t)(uintptr_t)handler;
+    IdtEntry64 *e = &g_idt[vec];
+    e->offset_low = (uint16_t)addr;
+    e->selector = 0x08;
+    e->ist = ist;
+    e->type_attr = 0x8E; /* present, DPL 0, 64-bit interrupt gate */
+    e->offset_mid = (uint16_t)(addr >> 16);
+    e->offset_high = (uint32_t)(addr >> 32);
+    e->reserved = 0;
+}
+
+static void idt_install(void) {
+    for (unsigned v = 0; v < 32; v++) {
+        bool has_err = (v == 8 || v == 10 || v == 11 || v == 12 || v == 13 ||
+                        v == 14 || v == 17 || v == 21 || v == 29 || v == 30);
+        idt_set(v, has_err ? (void *)isr_exc_err : (void *)isr_exc_noerr, 0);
+    }
+    idt_set(14, (void *)isr_page_fault, 0);
+    idt_set(8, (void *)isr_double_fault, 1); /* #DF on its own stack (IST1) */
+
+    tss64.ist[0] = (uint64_t)(uintptr_t)(g_df_stack + sizeof(g_df_stack));
+
+    DescriptorPtr idtr = { .limit = sizeof(g_idt) - 1, .base = (uint64_t)(uintptr_t)g_idt };
+    __asm__ __volatile__("lidt %0" :: "m"(idtr) : "memory");
+}
+
+/* ---------------- Fault probes ---------------- */
+/* Reads a byte and writes it back unchanged; faults if the page is read-only. */
+static void probe_write(volatile uint8_t *p) {
+    __asm__ __volatile__(
+        "leaq 1f(%%rip), %%rax\n\t"
+        "movq %%rax, g_recover_rip(%%rip)\n\t"
+        "movb (%0), %%cl\n\t"
+        "movb %%cl, (%0)\n\t"
+        "1:\n\t"
+        "movq $0, g_recover_rip(%%rip)\n\t"
+        :: "r"(p) : "rax", "rcx", "memory");
+}
+
+static void probe_read(volatile const uint8_t *p) {
+    __asm__ __volatile__(
+        "leaq 1f(%%rip), %%rax\n\t"
+        "movq %%rax, g_recover_rip(%%rip)\n\t"
+        "movb (%0), %%cl\n\t"
+        "1:\n\t"
+        "movq $0, g_recover_rip(%%rip)\n\t"
+        :: "r"(p) : "rax", "rcx", "memory");
+}
+
+static void probe_exec(void *code) {
+    g_expect_exec_fault = 1;
+    void (*fn)(void) = (void (*)(void))(uintptr_t)code;
+    fn();
+    g_expect_exec_fault = 0;
+}
+
+/* ---------------- Entry ---------------- */
+void kernel_main(uint64_t magic, uint64_t info) {
+    serial_init();
+    serial_puts("\nMAAT stage-1: long mode reached\n");
+
+    idt_install();
+
+    /* Boot protocol hand-off */
+    check(magic == MB1_BOOT_MAGIC || magic == MB2_BOOT_MAGIC, "multiboot magic in RDI");
+    serial_puts("       protocol: ");
+    serial_puts(magic == MB2_BOOT_MAGIC ? "multiboot2" : "multiboot1");
+    serial_puts("  info=");
+    serial_hex(info);
+    serial_puts("\n");
+    check(info != 0 && info < (1ULL << 32), "multiboot info pointer in RSI");
+    if (magic == MB1_BOOT_MAGIC && info != 0) {
+        const Mb1InfoHead *mbi = (const Mb1InfoHead *)(uintptr_t)info;
+        check((mbi->flags & 1u) != 0 && mbi->mem_upper > 0, "multiboot1 memory info readable");
+        serial_puts("       mem_upper KiB=");
+        serial_hex(mbi->mem_upper);
+        serial_puts("\n");
+    } else if (magic == MB2_BOOT_MAGIC && info != 0) {
+        const uint32_t *mb2 = (const uint32_t *)(uintptr_t)info;
+        check(mb2[0] >= 16u && (mb2[0] & 7u) == 0, "multiboot2 info total_size sane");
+    }
+
+    /* CPU mode and control registers */
+    uint64_t efer = rdmsr(MSR_EFER);
+    check((efer & (EFER_LME | EFER_LMA)) == (EFER_LME | EFER_LMA), "EFER.LME and EFER.LMA set");
+    check((efer & EFER_NXE) != 0, "EFER.NXE set");
+    uint64_t cr0 = read_cr0();
+    check((cr0 & CR0_PG) && (cr0 & CR0_WP) && !(cr0 & CR0_EM), "CR0.PG=1 WP=1 EM=0");
+    uint64_t cr4 = read_cr4();
+    check((cr4 & CR4_PAE) && (cr4 & CR4_OSFXSR), "CR4.PAE=1 OSFXSR=1");
+    check(read_mxcsr() == 0x9FC0u, "MXCSR == 0x9FC0");
+    check(read_tr() == 0x28u, "task register == 0x28 (TSS loaded)");
+    check(tss64.iopb_offset == 104u, "TSS IOPB offset == 104");
+
+    uint64_t rsp_now;
+    __asm__ __volatile__("mov %%rsp, %0" : "=r"(rsp_now));
+    check(rsp_now < (uint64_t)(uintptr_t)_kernel_end && rsp_now > (uint64_t)(uintptr_t)__text_start,
+          "RSP inside the kernel's boot stack");
+
+    /* Compiler-generated SSE code runs (would #UD without CR4.OSFXSR) */
+    check(sse_selftest(), "SSE double-precision arithmetic executed");
+
+    /* Higher-half direct map aliases physical memory */
+    volatile uint32_t *alias = (volatile uint32_t *)(uintptr_t)(HHDM_BASE + (uint64_t)(uintptr_t)&g_hhdm_sentinel);
+    check(*alias == 0xC0FFEE11u, "HHDM read alias matches identity map");
+    *alias = 0x5EED5EEDu;
+    check(g_hhdm_sentinel == 0x5EED5EEDu, "HHDM write visible through identity map");
+
+    /* W^X and NULL-page enforcement, observed through real page faults */
+    uint64_t before = g_pf_count;
+    probe_write((volatile uint8_t *)(uintptr_t)kernel_main);
+    check(g_pf_count == before + 1 && (g_last_pf_err & (PF_ERR_P | PF_ERR_W)) == (PF_ERR_P | PF_ERR_W) &&
+          g_last_pf_cr2 == (uint64_t)(uintptr_t)kernel_main,
+          "write to .text faults (W^X, CR0.WP)");
+
+    before = g_pf_count;
+    probe_write((volatile uint8_t *)(uintptr_t)__rodata_start);
+    check(g_pf_count == before + 1 && (g_last_pf_err & PF_ERR_W) != 0, "write to .rodata faults");
+
+    before = g_pf_count;
+    probe_exec(g_exec_probe);
+    check(g_pf_count == before + 1 && (g_last_pf_err & (PF_ERR_P | PF_ERR_ID)) == (PF_ERR_P | PF_ERR_ID) &&
+          g_last_pf_cr2 == (uint64_t)(uintptr_t)g_exec_probe,
+          "execute from .data faults (NX)");
+
+    before = g_pf_count;
+    probe_exec((void *)(uintptr_t)(HHDM_BASE + 0x200000u));
+    check(g_pf_count == before + 1 && (g_last_pf_err & PF_ERR_ID) != 0, "execute from HHDM 2 MiB page faults (NX)");
+
+    before = g_pf_count;
+    probe_read((volatile const uint8_t *)(uintptr_t)0);
+    check(g_pf_count == before + 1 && (g_last_pf_err & PF_ERR_P) == 0 && g_last_pf_cr2 == 0,
+          "read of NULL page faults (not present)");
+
+    /* storage_and_elf.c runs in-kernel (compiled with SSE allowed) */
+    static const uint8_t crc_vec[9] = { '1', '2', '3', '4', '5', '6', '7', '8', '9' };
+    check(crc32_ieee(crc_vec, sizeof(crc_vec)) == 0xCBF43926u, "crc32_ieee(\"123456789\") == 0xCBF43926");
+
+    static const int32_t va[3] = { 1 << 16, 2 << 16, -(3 << 16) };
+    static const int32_t vb[3] = { 4 << 16, 5 << 16, 6 << 16 };
+    int64_t dot = 0;
+    StatusCode st = deterministic_dot_q16_16(va, vb, 3, 0, &dot);
+    check(st == STATUS_OK && dot == -(4LL << 16), "Q16.16 dot product == -4.0");
+
+    /* Stage 2: capability attenuation and IPC, in-kernel */
+    static CapTable root_caps;
+    static CapTable driver_caps;
+    static IpcRing ring;
+    const uint64_t ep_id = 7;
+    cap_init_table(&root_caps);
+    cap_init_table(&driver_caps);
+    ipc_ring_init(&ring, ep_id);
+    int rc = cap_install_root(&root_caps, 0, CAP_TYPE_IPC_EP, ep_id, IPC_RING_SLOTS,
+                              CAP_RIGHT_IPC_TX | CAP_RIGHT_IPC_RX | CAP_RIGHT_GRANT, COH_WB, 0xA11CE);
+    check(rc == IPC_OK, "root IPC endpoint capability installed");
+    rc = cap_delegate(&root_caps, 0, &driver_caps, 0, CAP_RIGHT_IPC_TX, COH_WB, 0xD12117E2);
+    check(rc == IPC_OK, "delegate TX-only endpoint capability to driver");
+    rc = cap_delegate(&driver_caps, 0, &driver_caps, 1, CAP_RIGHT_IPC_TX, COH_WB, 0xBAD);
+    check(rc == IPC_ERR_PERM, "re-delegation without GRANT rejected");
+    IpcMsg m = { .opcode = 0x52454144u, .arg0 = 2048, .arg1 = 4096, .badge = 0xF0F0 };
+    check(ipc_send(&ring, &driver_caps, 0, &m) == IPC_OK, "driver sends on endpoint");
+    IpcMsg got = { 0 };
+    check(ipc_recv(&ring, &driver_caps, 0, &got) == IPC_ERR_PERM, "driver cannot receive (no RX right)");
+    check(ipc_recv(&ring, &root_caps, 0, &got) == IPC_OK && got.badge == 0xD12117E2u &&
+          got.opcode == 0x52454144u && got.arg0 == 2048,
+          "supervisor receives message stamped with driver badge");
+
+    serial_puts("       page faults taken (all expected): ");
+    serial_hex(g_pf_count);
+    serial_puts("\n");
+
+    if (g_failures == 0) {
+        serial_puts("MAAT: ALL CHECKS PASSED\n");
+        qemu_exit(EXIT_PASS);
+    }
+    serial_puts("MAAT: CHECKS FAILED\n");
+    qemu_exit(EXIT_FAIL);
+}
