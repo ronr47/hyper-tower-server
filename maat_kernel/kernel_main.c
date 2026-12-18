@@ -17,6 +17,7 @@
 #include "nvme.h"
 #include "blkdev.h"
 #include "elf_load.h"
+#include "apic.h"
 
 #define COM1             0x3F8u
 #define DEBUG_EXIT_PORT  0xF4u
@@ -188,6 +189,10 @@ static uint64_t rdmsr(uint32_t msr) {
     return ((uint64_t)hi << 32) | lo;
 }
 
+static void wrmsr(uint32_t msr, uint64_t v) {
+    __asm__ __volatile__("wrmsr" :: "c"(msr), "a"((uint32_t)v), "d"((uint32_t)(v >> 32)) : "memory");
+}
+
 static uint16_t read_tr(void) {
     uint16_t sel;
     __asm__ __volatile__("str %0" : "=r"(sel));
@@ -252,6 +257,42 @@ __attribute__((interrupt)) static void isr_exc_noerr(InterruptFrame *f) {
     fatal("exception", f, 0);
 }
 
+/* ---- Device interrupts: LAPIC timer, spurious, stray 8259 vectors ---- */
+#define VEC_TIMER     0x40u
+#define VEC_ONESHOT   0x41u
+#define VEC_SPURIOUS  0xFFu
+
+static Lapic g_lapic;
+static volatile uint64_t g_ticks;           /* periodic timer interrupts */
+static volatile uint64_t g_oneshot_hits;
+static volatile uint64_t g_apic_spurious;
+static volatile uint64_t g_pic_stray;
+
+__attribute__((interrupt)) static void isr_timer(InterruptFrame *f) {
+    (void)f;
+    g_ticks = g_ticks + 1;
+    lapic_eoi(&g_lapic);
+}
+
+__attribute__((interrupt)) static void isr_oneshot(InterruptFrame *f) {
+    (void)f;
+    g_oneshot_hits = g_oneshot_hits + 1;
+    lapic_eoi(&g_lapic);
+}
+
+/* The APIC's spurious vector: no EOI (SDM 10.9). */
+__attribute__((interrupt)) static void isr_apic_spurious(InterruptFrame *f) {
+    (void)f;
+    g_apic_spurious = g_apic_spurious + 1;
+}
+
+/* Remapped 8259 vectors. Every line is masked, so only spurious IRQ7/IRQ15
+ * can arrive, and those take no EOI either. Counted and reported. */
+__attribute__((interrupt)) static void isr_pic_stray(InterruptFrame *f) {
+    (void)f;
+    g_pic_stray = g_pic_stray + 1;
+}
+
 static void idt_set(unsigned vec, void *handler, uint8_t ist) {
     uint64_t addr = (uint64_t)(uintptr_t)handler;
     IdtEntry64 *e = &g_idt[vec];
@@ -272,6 +313,12 @@ static void idt_install(void) {
     }
     idt_set(14, (void *)isr_page_fault, 0);
     idt_set(8, (void *)isr_double_fault, 1); /* #DF on its own stack (IST1) */
+    for (unsigned v = PIC_VECTOR_BASE; v < PIC_VECTOR_BASE + 16u; v++) {
+        idt_set(v, (void *)isr_pic_stray, 0);
+    }
+    idt_set(VEC_TIMER, (void *)isr_timer, 0);
+    idt_set(VEC_ONESHOT, (void *)isr_oneshot, 0);
+    idt_set(VEC_SPURIOUS, (void *)isr_apic_spurious, 0);
 
     tss64.ist[0] = (uint64_t)(uintptr_t)(g_df_stack + sizeof(g_df_stack));
 
@@ -726,6 +773,171 @@ static void run_pmm_checks(uint64_t magic, uint64_t info) {
         pa = next;
     }
     check(ok && g_pmm.free_count == free0, "PMM: all frames freed back");
+}
+
+/* ---------------- Interrupts: 8259 off, LAPIC on, LAPIC timer calibrated by the PIT ---------------- */
+#define LAPIC_VA        0xFFFFC00000100000ULL   /* PML4[384], UC mapping of the xAPIC page */
+#define APIC_BASE_EN    (1ULL << 11)
+#define APIC_BASE_X2    (1ULL << 10)
+#define TIMER_HZ        1000u
+
+static uint32_t xapic_rd(void *ctx, uint32_t off) {
+    return mmio_read32((const volatile uint32_t *)((uintptr_t)ctx + off));
+}
+
+static void xapic_wr(void *ctx, uint32_t off, uint32_t v) {
+    mmio_write32((volatile uint32_t *)((uintptr_t)ctx + off), v);
+}
+
+static uint32_t x2apic_rd(void *ctx, uint32_t off) {
+    (void)ctx;
+    return (uint32_t)rdmsr(lapic_x2apic_msr(off));
+}
+
+static void x2apic_wr(void *ctx, uint32_t off, uint32_t v) {
+    (void)ctx;
+    wrmsr(lapic_x2apic_msr(off), v);
+}
+
+static uint8_t port_in8(void *ctx, uint16_t port) {
+    (void)ctx;
+    return inb_port(port);
+}
+
+static void port_out8(void *ctx, uint16_t port, uint8_t v) {
+    (void)ctx;
+    outb_port(port, v);
+}
+
+static void irq_enable(void) {
+    __asm__ __volatile__("sti" ::: "memory");
+}
+
+static void irq_disable(void) {
+    __asm__ __volatile__("cli" ::: "memory");
+}
+
+static uint64_t g_ticks_before_storage;
+static bool g_timer_running;
+
+static void run_timer_checks(void) {
+    const VmmSpace s = { read_cr3() & VMM_ADDR_MASK, HHDM_BASE, pmm_vmm_alloc, pmm_vmm_free,
+                         invlpg_addr, &g_pmm };
+    const PortIo io = { port_in8, port_out8, NULL };
+
+    check(pic_disable(&io) == STATUS_OK, "8259 PICs remapped to 0x20-0x2F and fully masked");
+
+    /* Use the mode firmware left: x2APIC (MSRs) if enabled, else xAPIC MMIO
+     * remapped UC (the direct map is write-back). */
+    uint64_t base = rdmsr(MSR_APIC_BASE);
+    if (!(base & APIC_BASE_EN)) {
+        wrmsr(MSR_APIC_BASE, base | APIC_BASE_EN);
+        base = rdmsr(MSR_APIC_BASE);
+    }
+    bool x2 = (base & APIC_BASE_X2) != 0;
+    uint64_t pa = base & 0x000FFFFFFFFFF000ULL;
+    bool mapped = false;
+    bool ok = (base & APIC_BASE_EN) != 0;
+    if (ok && !x2) {
+        mapped = vmm_map_4k(&s, LAPIC_VA, pa, VMM_PROT_W | VMM_PROT_UC) == STATUS_OK;
+        VmmInfo qi;
+        ok = mapped && vmm_query(&s, LAPIC_VA, &qi) == STATUS_OK && qi.prot == (VMM_PROT_W | VMM_PROT_UC);
+    }
+    check(ok, x2 ? "LAPIC enabled, x2APIC mode (MSR access)" : "LAPIC enabled, xAPIC page mapped UC+NX through vmm_wx");
+
+    g_lapic = (Lapic){ 0 };
+    g_lapic.regs = x2 ? (LapicRegs){ x2apic_rd, x2apic_wr, NULL }
+                      : (LapicRegs){ xapic_rd, xapic_wr, (void *)(uintptr_t)LAPIC_VA };
+    g_lapic.io = io;
+    g_lapic.x2apic = x2;
+    g_lapic.spin_limit = 10000000u;
+    StatusCode st = ok ? lapic_init(&g_lapic, VEC_SPURIOUS) : STATUS_ERR_HW_FAULT;
+    check(st == STATUS_OK, "LAPIC software-enabled: LVTs masked, TPR 0, spurious vector 0xFF");
+
+    /* Calibrate twice: both runs must succeed and agree within 2%. */
+    uint32_t r1 = 0, r2 = 0;
+    st = st == STATUS_OK ? lapic_calibrate(&g_lapic, 20) : st;
+    r1 = g_lapic.ticks_per_ms;
+    st = st == STATUS_OK ? lapic_calibrate(&g_lapic, 20) : st;
+    r2 = g_lapic.ticks_per_ms;
+    uint32_t diff = r1 > r2 ? r1 - r2 : r2 - r1;
+    check(st == STATUS_OK && r1 && r2 && (uint64_t)diff * 50u <= r2,
+          "LAPIC timer calibrated against PIT channel 0 (two runs agree within 2%)");
+    serial_puts("       LAPIC id=");
+    serial_hex(g_lapic.id);
+    serial_puts(" version=");
+    serial_hex(g_lapic.version);
+    serial_puts(" max_lvt=");
+    serial_hex(g_lapic.max_lvt);
+    serial_puts(x2 ? " mode=x2apic" : " mode=xapic");
+    serial_puts(" ticks_per_ms(div16)=");
+    serial_hex(r2);
+    serial_puts("\n");
+
+    /* Interrupts on with every source masked: nothing may arrive. */
+    bool cal = st == STATUS_OK;
+    uint64_t t0 = g_ticks;
+    irq_enable();
+    ok = cal && pit_wait_ms(&io, 10, g_lapic.spin_limit) == STATUS_OK && g_ticks == t0;
+    check(ok, "IF=1 with the timer LVT masked: no timer interrupts");
+
+    /* Periodic 1 kHz: count ticks over 100 PIT milliseconds. */
+    uint64_t dt = 0;
+    if (cal && lapic_timer_periodic(&g_lapic, VEC_TIMER, TIMER_HZ) == STATUS_OK) {
+        t0 = g_ticks;
+        ok = pit_wait_ms(&io, 100, g_lapic.spin_limit) == STATUS_OK;
+        dt = g_ticks - t0;
+    } else {
+        ok = false;
+    }
+    check(ok && dt >= 80 && dt <= 120, "periodic LAPIC timer at 1 kHz: 100 +/- 20 ticks in 100 PIT ms");
+    serial_puts("       TIMER ticks_in_100ms=");
+    serial_hex(dt);
+    serial_puts("\n");
+
+    /* hlt sleeps until the next interrupt; the timer must wake it each time. */
+    t0 = g_ticks;
+    for (unsigned i = 0; ok && i < 5; i++) {
+        uint64_t before = g_ticks;
+        __asm__ __volatile__("hlt" ::: "memory");
+        ok = g_ticks > before;
+    }
+    check(ok && g_ticks >= t0 + 5, "hlt is woken by the timer interrupt (5 of 5)");
+
+    /* One-shot: exactly one interrupt, then the counter stays at 0. */
+    lapic_timer_stop(&g_lapic);
+    uint64_t h0 = g_oneshot_hits;
+    ok = cal && lapic_timer_oneshot(&g_lapic, VEC_ONESHOT, 5000) == STATUS_OK &&
+         pit_wait_ms(&io, 20, g_lapic.spin_limit) == STATUS_OK && g_oneshot_hits == h0 + 1 &&
+         g_lapic.regs.rd(g_lapic.regs.ctx, LAPIC_TIMER_CUR) == 0;
+    check(ok, "one-shot LAPIC timer (5 ms) fires exactly once");
+
+    /* Leave the 1 kHz tick running through the storage checks. */
+    g_timer_running = cal && lapic_timer_periodic(&g_lapic, VEC_TIMER, TIMER_HZ) == STATUS_OK;
+    g_ticks_before_storage = g_ticks;
+    check(g_timer_running, "1 kHz timer left running for the storage and ELF checks");
+    if (!g_timer_running) {
+        irq_disable();
+    }
+}
+
+/* After the storage checks: the timer kept running throughout, and stops. */
+static void run_timer_final_checks(void) {
+    const PortIo io = { port_in8, port_out8, NULL };
+    uint64_t during = g_ticks - g_ticks_before_storage;
+    check(g_timer_running && during > 0, "timer interrupts kept arriving during AHCI, NVMe and ELF checks");
+    lapic_timer_stop(&g_lapic);
+    uint64_t t0 = g_ticks;
+    bool ok = pit_wait_ms(&io, 10, g_lapic.spin_limit) == STATUS_OK && g_ticks == t0;
+    irq_disable();
+    check(ok, "timer stopped: no interrupts in the next 10 PIT ms");
+    serial_puts("       TIMER_OK ticks_during_storage=");
+    serial_hex(during);
+    serial_puts(" apic_spurious=");
+    serial_hex(g_apic_spurious);
+    serial_puts(" pic_stray=");
+    serial_hex(g_pic_stray);
+    serial_puts("\n");
 }
 
 /* ---------------- ELF: load and run the test program from GPT partition 2 ---------------- */
@@ -1234,8 +1446,10 @@ void kernel_main(uint64_t magic, uint64_t info) {
     run_discovery(magic, info);
     run_vmm_checks();
     run_pmm_checks(magic, info);
+    run_timer_checks();
     run_ahci_checks(magic, info);
     run_nvme_checks(magic, info);
+    run_timer_final_checks();
 
     serial_puts("       page faults taken (all expected): ");
     serial_hex(g_pf_count);

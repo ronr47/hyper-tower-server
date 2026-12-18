@@ -31,6 +31,7 @@ boot module (`-initrd` for mb1, `module2` for GRUB).
 | `nvme.c/.h` | polled NVMe driver: reset/enable, admin queue, IDENTIFY, one I/O queue pair, PRP read/write/flush, controller shutdown |
 | `blkdev.c/.h` | one block-device interface over AHCI and NVMe; request splitting by the device's per-command limit; GPT partitions as bounds-checked windows |
 | `elf_load.c/.h` | static ELF64 loader from a partition into fresh PMM frames mapped through `vmm_wx`, with unload |
+| `apic.c/.h` | 8259 PICs remapped and masked; local APIC bring-up (xAPIC or x2APIC); LAPIC timer calibrated against PIT channel 0, periodic and one-shot |
 | `tests/elf_payload.c/.ld` | test program written into GPT partition 2 and run by the kernel |
 | `hw_spec.h` | packed hardware structs with static layout asserts, barriers, port I/O |
 | `libk.c` | `memset`/`memcpy`/`memmove`/`memcmp` (GCC may emit calls even when freestanding) |
@@ -171,14 +172,39 @@ boot module (`-initrd` for mb1, `module2` for GRUB).
   its data faults; the return value proves its bss started zeroed; unloading
   returns every frame.
 
+## Interrupts and timer (`apic`)
+
+* `pic_disable` remaps both 8259s to vectors 0x20–0x2F and masks every line;
+  their vectors get a handler that only counts, for spurious IRQ7/IRQ15.
+* `lapic_init` checks the version register for an integrated APIC, masks every
+  LVT entry the APIC implements, sets TPR 0 and enables it with spurious
+  vector 0xFF. The kernel uses the mode firmware left: x2APIC through MSRs
+  0x800+, otherwise the xAPIC page mapped UC+NX at `0xFFFFC00000100000`
+  through `vmm_wx`.
+* `lapic_calibrate` counts the LAPIC timer (divide 16) against PIT channel 0
+  in mode 2, read with latch commands. Both clocks are sampled over the same
+  window and the rate comes from the measured PIT ticks, so slow polling does
+  not bias it. Every wait is bounded by `spin_limit` polls.
+* `lapic_timer_periodic(hz)` / `lapic_timer_oneshot(us)` / `lapic_timer_stop`;
+  handlers call `lapic_eoi` (the spurious vector does not).
+* Host tests (`tests/apic_test.c`): a simulated PIC, PIT and LAPIC on one
+  simulated clock check remap and masking, PIT waits across counter wrap,
+  init refusals, calibration accuracy at several bus rates and poll speeds,
+  and the periodic/one-shot register contract.
+* Boot checks: calibrated twice (must agree within 2%); with IF=1 and the
+  timer masked nothing arrives; 1 kHz periodic gives 100 ± 20 ticks in 100
+  PIT ms; `hlt` is woken 5 of 5 times; a 5 ms one-shot fires exactly once; the
+  1 kHz tick keeps running through the AHCI, NVMe and ELF checks, then stops.
+
 ## Known limits
 
 * Not yet a higher-half kernel; `-mcmodel=kernel` would need PML4[511]/PDPT[510]
   and a split physical/virtual link.
 * 2 MiB–4 GiB is mapped write-back, including MMIO holes; device drivers must
   remap MMIO as UC before use.
-* AHCI and NVMe are polled with one command in flight and no interrupts;
-  their timeouts count polls, not wall time. AHCI handles 512-byte sectors
+* AHCI and NVMe are polled with one command in flight and do not use
+  interrupts; their timeouts still count polls, not wall time, although a
+  calibrated timer now exists. AHCI handles 512-byte sectors
   only; NVMe uses namespace 1 and one I/O queue pair.
 * PCI scan uses legacy port I/O only; the ECAM base is reported but not used.
 * The PMM tracks frames below 4 GiB only (the extent of the direct map),
@@ -189,6 +215,8 @@ boot module (`-initrd` for mb1, `module2` for GRUB).
 * `cap_revoke` does not revoke capabilities derived from the revoked slot.
 * `nvme_build_io_sqe` (storage_and_elf) and the NVMe driver both cap a
   command at one PRP list page; neither chains lists.
+* Only the LAPIC timer interrupt is used: no IOAPIC routing, no MSI, one CPU.
+  The ticks are counted, not yet used for scheduling or timeouts.
 * `elf_load` handles static images only, up to 1 MiB mapped (256 pages) and
   16 `PT_LOAD` segments, with headers in the first 4 KiB. There is no user
   mode yet: the test program runs in ring 0 with supervisor pages.

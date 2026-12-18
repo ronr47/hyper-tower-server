@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Hosted unit tests for storage_and_elf.c, ipc_cap.c, discovery.c, vmm_wx.c, pmm.c, ahci.c, nvme.c, blkdev.c and elf_load.c under ASan + UBSan.
+# Hosted unit tests for storage_and_elf.c, ipc_cap.c, discovery.c, vmm_wx.c, pmm.c, ahci.c, nvme.c, blkdev.c, elf_load.c and apic.c under ASan + UBSan.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p build
@@ -21,3 +21,5 @@ gcc "${SAN[@]}" tests/nvme_test.c nvme.c -o build/nvme_test
 gcc "${SAN[@]}" tests/blk_elf_test.c blkdev.c elf_load.c pmm.c vmm_wx.c discovery.c storage_and_elf.c \
     ahci.c nvme.c -o build/blk_elf_test
 ./build/blk_elf_test
+gcc "${SAN[@]}" tests/apic_test.c apic.c -o build/apic_test
+./build/apic_test
