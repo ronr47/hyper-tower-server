@@ -6,6 +6,7 @@ members = [
     "sandboxes/native_high_performance",
     "sandboxes/native_metrics",
     "sandboxes/volatile_os_engine",
+    "sandboxes/polyglot_hdr",
 ]
 
 [profile.release]
