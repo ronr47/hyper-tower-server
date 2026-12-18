@@ -1131,7 +1131,10 @@ fn run_repl(cfg: &mut AgentConfig, history: &mut Vec<WalEntry>, telem: &mut Tele
             }
             "/reset" => {
                 if cfg.wal_path.exists() {
-                    let _ = fs::remove_file(&cfg.wal_path);
+                    match archive_wal(&cfg.wal_path) {
+                Ok(p) => eprintln!("  archived WAL -> {}", p.display()),
+                Err(e) => eprintln!("  wal archive skipped: {e}"),
+            }
                 }
                 history.clear();
                 telem.turns = 0;
