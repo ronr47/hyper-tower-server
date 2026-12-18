@@ -1,0 +1,40 @@
+#+TITLE: Linum Substrate — Sovereign Silicon Architecture
+#+SUBTITLE: Truth-Centered Design Blueprint (Dellamarie // x86_64)
+#+PROPERTY: header-args :tangle no
+
+* 1. The Covenant (Philosophy & Core Types)
+Software dies when it forgets what it is running on. It piles abstraction
+upon abstraction until the programmer is no longer shaping electricity in
+silicon, but negotiating with ghosts in a hallway of mirrors.
+
+Dellamarie exists to reverse that amnesia.
+
+- The One Essential Problem: Move intent across bare silicon, memory rings,
+  and network boundaries with zero translation lies and zero hidden state.
+- Truth Exit Code: =0x42= (OPTIMAL). Silence on success. Distinct non-zero
+  exit codes on invariant violation.
+
+* 2. The Floorplan (Fixed Arena)
+Allocate one contiguous slab at birth. Sub-allocate linearly with bump
+pointers; reclaim entire phases in O(1) by resetting the cursor.
+
+See: =include/linum_arena.h=
+
+* 3. The Pulse (Laminar Ring)
+Power-of-two shared-memory ring buffers aligned to 64-byte cache lines,
+governed by atomic =write_cursor= and =read_cursor=. Zero locks, zero
+syscalls, zero serialization.
+
+See: =include/laminar_ring.h=
+
+* 4. The Gate (Pin-Hole Loader)
+Every sovereign binary enters through =/usr/local/bin/linum_loader= via
+=binfmt_misc=. Trust is geometric, not bureaucratic.
+
+* 5. The Instruments (Bare-Metal Probes)
+=silicon_pulse= and =arena_pulse= read directly from sysfs and memory rings,
+return =0x42= when healthy, and emit zero stdout noise.
+
+* 6. The Outer Edge (Ingress)
+=ingress_gateway.go= distills untrusted external bytes into fixed-size ring
+frames at the boundary, dropping malformed packets without blocking the ring.
