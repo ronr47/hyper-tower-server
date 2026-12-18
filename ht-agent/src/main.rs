@@ -57,6 +57,7 @@ struct Telemetry {
     local_delegations: u32,
     last_latency_ms: u64,
     last_shadow_ref: String,
+    prev_shadow_ref: String,
 }
 
 fn now_secs() -> u64 {
@@ -132,6 +133,10 @@ fn load_wal(path: &Path) -> io::Result<Vec<WalEntry>> {
         }
     }
     Ok(entries)
+}
+
+fn is_full_hex_ref(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn create_git_shadow_snapshot() -> String {
