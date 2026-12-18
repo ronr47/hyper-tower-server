@@ -15,6 +15,8 @@
 #include "pmm.h"
 #include "ahci.h"
 #include "nvme.h"
+#include "blkdev.h"
+#include "elf_load.h"
 
 #define COM1             0x3F8u
 #define DEBUG_EXIT_PORT  0xF4u
@@ -726,6 +728,85 @@ static void run_pmm_checks(uint64_t magic, uint64_t info) {
     check(ok && g_pmm.free_count == free0, "PMM: all frames freed back");
 }
 
+/* ---------------- ELF: load and run the test program from GPT partition 2 ---------------- */
+#define ELF_WIN_VA  0xFFFFC00010000000ULL   /* PML4[384]; tests/elf_payload.ld links here */
+#define ELF_SEED    0x5EEDULL
+
+/* What tests/elf_payload.c returns for a fresh load: .data counter 0x1111 plus
+ * the table hash, xor the last .bss byte it wrote (4999 & 0xFF). */
+static uint64_t payload_expected(uint64_t seed) {
+    static const uint32_t table[8] = { 3, 1, 4, 1, 5, 9, 2, 6 };
+    uint64_t acc = seed;
+    for (unsigned i = 0; i < 8; i++) {
+        acc = acc * 31u + table[i];
+    }
+    return (0x1111u + acc) ^ (uint8_t)4999u;
+}
+
+/* Open partition 2 through blkdev, load payload.elf with elf_load, let the CPU
+ * confirm the permissions, run it, unload it. */
+static void run_elf_from(const BlkDev *dev, const DiscGptInfo *gpt, bool nvme) {
+    const VmmSpace s = { read_cr3() & VMM_ADDR_MASK, HHDM_BASE, pmm_vmm_alloc, pmm_vmm_free,
+                         invlpg_addr, &g_pmm };
+    const uint64_t free0 = g_pmm.free_count;
+    static ElfImage img;
+
+    BlkPart part;
+    StatusCode st = blk_part_open(&part, dev, gpt, 1);
+    check(st == STATUS_OK && part.first_lba == gpt->parts[1].first_lba &&
+          part.nblocks == gpt->parts[1].last_lba - gpt->parts[1].first_lba + 1u,
+          nvme ? "NVMe: GPT partition 2 opened through blkdev" : "AHCI: GPT partition 2 opened through blkdev");
+
+    const ElfLoadEnv e = { &s, &g_pmm, HHDM_BASE, ELF_WIN_VA, ELF_WIN_VA + 0x1000000u, 0x100000u };
+    st = st == STATUS_OK ? elf_load_part(&e, &part, &img) : st;
+    static const uint32_t want[4] = { VMM_PROT_X, VMM_PROT_R, VMM_PROT_W, VMM_PROT_W };
+    bool ok = st == STATUS_OK && img.npages == 4 && img.entry == ELF_WIN_VA &&
+              img.va_lo == ELF_WIN_VA && img.va_hi == ELF_WIN_VA + 0x4000u;
+    for (uint32_t i = 0; ok && i < img.npages; i++) {
+        VmmInfo qi;
+        uint64_t k = (img.pages[i].va - ELF_WIN_VA) / 4096u;
+        ok = k < 4 && vmm_query(&s, img.pages[i].va, &qi) == STATUS_OK && qi.pa == img.pages[i].pa &&
+             qi.prot == want[k] && img.pages[i].prot == want[k];
+    }
+    check(ok, nvme ? "NVMe: payload.elf loaded from partition 2: RX text, R rodata, RW data+bss"
+                   : "AHCI: payload.elf loaded from partition 2: RX text, R rodata, RW data+bss");
+
+    /* The CPU enforces them: writes to text and rodata fault, data does not,
+     * and an instruction fetch from data faults (NX). */
+    uint64_t before = g_pf_count;
+    if (ok) {
+        probe_write((volatile uint8_t *)(uintptr_t)ELF_WIN_VA);
+        probe_write((volatile uint8_t *)(uintptr_t)(ELF_WIN_VA + 0x1000u));
+        probe_write((volatile uint8_t *)(uintptr_t)(ELF_WIN_VA + 0x2000u));
+        probe_exec((void *)(uintptr_t)(ELF_WIN_VA + 0x3000u));
+    }
+    check(ok && g_pf_count == before + 3,
+          nvme ? "NVMe: CPU faults on writes to payload text/rodata and on executing its data"
+               : "AHCI: CPU faults on writes to payload text/rodata and on executing its data");
+
+    uint64_t r = 0;
+    if (ok) {
+        uint64_t (*entry)(uint64_t) = (uint64_t (*)(uint64_t))(uintptr_t)img.entry;
+        r = entry(ELF_SEED);
+    }
+    check(ok && r == payload_expected(ELF_SEED),
+          nvme ? "NVMe: payload ran in ring 0 and returned the expected value (its .bss started zeroed)"
+               : "AHCI: payload ran in ring 0 and returned the expected value (its .bss started zeroed)");
+    serial_puts(nvme ? "       ELF_RUN_NVME" : "       ELF_RUN_AHCI");
+    serial_puts(" pages=");
+    serial_hex(img.npages);
+    serial_puts(" result=");
+    serial_hex(r);
+    serial_puts("\n");
+
+    StatusCode ur = st == STATUS_OK ? elf_unload(&e, &img) : STATUS_OK;
+    VmmInfo qi;
+    check(ur == STATUS_OK && vmm_query(&s, ELF_WIN_VA, &qi) != STATUS_OK && g_pmm.free_count == free0 &&
+          g_pmm.bad_frees == 0,
+          nvme ? "NVMe: payload unloaded, every frame back in the PMM"
+               : "AHCI: payload unloaded, every frame back in the PMM");
+}
+
 /* ---------------- AHCI: read the SATA disk through DMA into PMM frames ---------------- */
 #define AHCI_ABAR_VA   0xFFFFC00000200000ULL   /* PML4[384], UC mapping of the ABAR */
 #define AHCI_DISK_VA   0xFFFFC00000400000ULL   /* whole-disk copy, PMM frames mapped contiguously */
@@ -860,6 +941,14 @@ static void run_ahci_checks(uint64_t magic, uint64_t info) {
     serial_puts(" partitions=");
     serial_hex(st == STATUS_OK ? gpt.used_count : 0);
     serial_puts("\n");
+
+    /* The same disk through the block layer: load and run the test program. */
+    BlkDev bd;
+    bool have_bd = st == STATUS_OK && blk_from_ahci(&bd, &port) == STATUS_OK;
+    check(have_bd, "AHCI: blkdev over the SATA port");
+    if (have_bd) {
+        run_elf_from(&bd, &gpt, false);
+    }
 
     /* Tear down: stop the port, unmap, give every frame back. */
     ok = !port.started || ahci_port_stop(&port) == STATUS_OK;
@@ -1004,6 +1093,14 @@ static void run_nvme_checks(uint64_t magic, uint64_t info) {
     serial_puts(" partitions=");
     serial_hex(st == STATUS_OK ? gpt.used_count : 0);
     serial_puts("\n");
+
+    /* The same namespace through the block layer: load and run the test program. */
+    BlkDev bd;
+    bool have_bd = st == STATUS_OK && blk_from_nvme(&bd, &nc) == STATUS_OK;
+    check(have_bd, "NVMe: blkdev over namespace 1");
+    if (have_bd) {
+        run_elf_from(&bd, &gpt, true);
+    }
 
     /* Tear down: delete queues, shut down, unmap, give every frame back. */
     ok = nvme_shutdown(&nc) == STATUS_OK && !nc.ready;

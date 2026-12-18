@@ -29,6 +29,9 @@ boot module (`-initrd` for mb1, `module2` for GRUB).
 | `pmm.c/.h` | 4 KiB frame allocator from the Multiboot 1/2 memory map; usable/free bitmaps, refuses reserved and double frees |
 | `ahci.c/.h` | polled AHCI driver: port discovery, IDENTIFY, LBA48 DMA read/write over scattered 4 KiB frames, error recovery |
 | `nvme.c/.h` | polled NVMe driver: reset/enable, admin queue, IDENTIFY, one I/O queue pair, PRP read/write/flush, controller shutdown |
+| `blkdev.c/.h` | one block-device interface over AHCI and NVMe; request splitting by the device's per-command limit; GPT partitions as bounds-checked windows |
+| `elf_load.c/.h` | static ELF64 loader from a partition into fresh PMM frames mapped through `vmm_wx`, with unload |
+| `tests/elf_payload.c/.ld` | test program written into GPT partition 2 and run by the kernel |
 | `hw_spec.h` | packed hardware structs with static layout asserts, barriers, port I/O |
 | `libk.c` | `memset`/`memcpy`/`memmove`/`memcmp` (GCC may emit calls even when freestanding) |
 
@@ -137,6 +140,37 @@ boot module (`-initrd` for mb1, `module2` for GRUB).
   `run_qemu_test.sh` fails if `nvme.img` or `sata.img` differs from
   `gpt.img` afterwards.
 
+## Block layer (`blkdev`)
+
+* `BlkDev` wraps a driver's read/write call with its block size, block count
+  and frames per command (AHCI: 16; NVMe: MDTS, at most 64). `blk_rw` checks
+  the request once (frame count must match exactly, range inside the device)
+  and splits it into commands; `blk_rw_contig` does the same for a
+  contiguous buffer in batches that are whole commands.
+* `blk_part_open` / `blk_part_find_type` turn a parsed GPT entry into a
+  window: the GPT must describe this device (same LBA count) and the entry
+  must lie in the usable range. Partition I/O uses relative LBAs and is
+  refused before reaching the device if it leaves the partition.
+
+## ELF loading (`elf_load`)
+
+* Loads a static `ET_EXEC` x86_64 image from block 0 of a partition. Every
+  `PT_LOAD` is checked before any frame is taken: inside the caller's VA
+  window, no overflow, `filesz <= memsz`, file bytes inside the partition and
+  the size cap, never W+X, no overlapping segments, entry in an executable
+  segment; `PT_DYNAMIC`, `PT_INTERP` and `PT_TLS` are refused.
+* A page shared by two segments must have the same permissions in both, so
+  no page is mapped with the wrong rights. Frames are zeroed and filled
+  through the direct map and mapped only when every page is complete; any
+  failure unmaps and frees everything. The returned `ElfImage` records each
+  page, and `elf_unload` frees only frames still mapped where it put them.
+* Boot checks: `tests/elf_payload.c` (RX text, R rodata, RW data + two pages
+  of bss) is written into partition 2 by `tests/make_gpt_image.sh`, loaded
+  through `blkdev` from NVMe in every boot and from AHCI in q35, and run in
+  ring 0. The CPU confirms writes to its text and rodata fault and executing
+  its data faults; the return value proves its bss started zeroed; unloading
+  returns every frame.
+
 ## Known limits
 
 * Not yet a higher-half kernel; `-mcmodel=kernel` would need PML4[511]/PDPT[510]
@@ -155,3 +189,7 @@ boot module (`-initrd` for mb1, `module2` for GRUB).
 * `cap_revoke` does not revoke capabilities derived from the revoked slot.
 * `nvme_build_io_sqe` (storage_and_elf) and the NVMe driver both cap a
   command at one PRP list page; neither chains lists.
+* `elf_load` handles static images only, up to 1 MiB mapped (256 pages) and
+  16 `PT_LOAD` segments, with headers in the first 4 KiB. There is no user
+  mode yet: the test program runs in ring 0 with supervisor pages.
+  `storage_and_elf.c` still has the older in-memory `load_elf64_segments`.

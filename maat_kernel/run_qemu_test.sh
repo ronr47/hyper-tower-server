@@ -13,8 +13,8 @@ cd "$(dirname "$0")"
 MODE="${1:-all}"
 OUT=build
 TIMEOUT_S=120
-[ -f "$OUT/kernel.elf" ] || ./build_and_audit.sh >/dev/null
-tests/make_gpt_image.sh "$OUT/gpt.img"
+[ -f "$OUT/kernel.elf" ] && [ -f "$OUT/payload.elf" ] || ./build_and_audit.sh >/dev/null
+tests/make_gpt_image.sh "$OUT/gpt.img" "$OUT/payload.elf"   # payload at the start of partition 2
 cp "$OUT/gpt.img" "$OUT/nvme.img"
 cp "$OUT/gpt.img" "$OUT/sata.img"   # q35 AHCI disk; the kernel writes to it and restores it
 NVME=(-drive "if=none,id=nv0,format=raw,file=$OUT/nvme.img" -device nvme,serial=maat0,drive=nv0)
@@ -49,12 +49,12 @@ run_case() {
 
 status=0
 if [ "$MODE" = mb1 ] || [ "$MODE" = all ]; then
-    run_case mb1 "DISC_NVMe DISC_GPT NVME_GPT" -kernel "$OUT/kernel32.elf" -initrd "$OUT/gpt.img" "${NVME[@]}" \
+    run_case mb1 "DISC_NVMe DISC_GPT NVME_GPT ELF_RUN_NVME" -kernel "$OUT/kernel32.elf" -initrd "$OUT/gpt.img" "${NVME[@]}" \
         || status=1
 fi
 
 if [ "$MODE" = q35 ] || [ "$MODE" = all ]; then
-    run_case q35 "DISC_NVMe DISC_AHCI DISC_ECAM DISC_GPT AHCI_GPT NVME_GPT" -machine q35 \
+    run_case q35 "DISC_NVMe DISC_AHCI DISC_ECAM DISC_GPT AHCI_GPT NVME_GPT ELF_RUN_AHCI ELF_RUN_NVME" -machine q35 \
         -kernel "$OUT/kernel32.elf" -initrd "$OUT/gpt.img" "${NVME[@]}" \
         -drive "if=none,id=sata0,format=raw,file=$OUT/sata.img" -device ide-hd,drive=sata0,bus=ide.0 || status=1
 fi
@@ -84,7 +84,7 @@ if [ "$MODE" = mb2 ] || [ "$MODE" = all ]; then
             >"$OUT/grub-mkrescue.log" 2>&1 \
             || { echo "grub-mkrescue failed:"; cat "$OUT/grub-mkrescue.log"; exit 1; }
         echo "== mb2: GRUB platform $grub_platform"
-        run_case mb2 "DISC_NVMe DISC_GPT NVME_GPT" "${fw_args[@]}" "${NVME[@]}" -cdrom "$OUT/maat.iso" -boot d || status=1
+        run_case mb2 "DISC_NVMe DISC_GPT NVME_GPT ELF_RUN_NVME" "${fw_args[@]}" "${NVME[@]}" -cdrom "$OUT/maat.iso" -boot d || status=1
     else
         echo "== mb2: SKIPPED (need grub-mkrescue with i386-pc, or x86_64-efi + OVMF)"
     fi
