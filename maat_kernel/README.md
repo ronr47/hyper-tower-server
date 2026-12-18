@@ -26,6 +26,7 @@ boot module (`-initrd` for mb1, `module2` for GRUB).
 | `ipc_cap.c/.h` | capability table with monotonic attenuation, SPSC IPC ring bound to an endpoint |
 | `discovery.c/.h` | runtime discovery: RSDP (MB2 tag 14/15 or BIOS scan), RSDT/XSDT → MADT/HPET/MCFG, PCI scan with BAR sizing, GPT parse |
 | `vmm_wx.c/.h` | 4 KiB map/unmap/query on the live page tables; W^X in the leaf, never widens shared entries, never replaces a mapping, frees only tables it created |
+| `pmm.c/.h` | 4 KiB frame allocator from the Multiboot 1/2 memory map; usable/free bitmaps, refuses reserved and double frees |
 | `hw_spec.h` | packed hardware structs with static layout asserts, barriers, port I/O |
 | `libk.c` | `memset`/`memcpy`/`memmove`/`memcmp` (GCC may emit calls even when freestanding) |
 
@@ -71,6 +72,29 @@ boot module (`-initrd` for mb1, `module2` for GRUB).
   read-only page faults, code runs from a new RX page, the same bytes through
   an RW alias fault on execute, and unmap returns every table frame.
 
+## Physical memory (`pmm`)
+
+* `pmm_parse_multiboot` reads the MB1 (flags bit 6) or MB2 (tag 6) memory map
+  and records as reserved the info block and everything it points to: module
+  table, modules, command lines, module strings, boot loader name, ELF
+  section headers, drive, APM and VBE data. It fails rather than drop an
+  entry (`STATUS_ERR_OVERFLOW`) or guess when there is no map.
+* A frame is usable only inside an available region and outside every
+  non-available region (reserved wins overlaps), every reserved span, the
+  first 1 MiB and the bitmaps. Available regions are aligned inward,
+  reserved ones outward. Frame 0 is never usable, so 0 means "no frame".
+* Two bitmaps: `usable` is fixed at init, `free` changes. The bitmaps are
+  placed in the first gap of available RAM that avoids every reserved span
+  and region, not blindly after the kernel (QEMU puts the boot module there).
+* `pmm_free` returns `STATUS_ERR_PERM` for a reserved frame,
+  `STATUS_ERR_CORRUPT` for a double free and `STATUS_ERR_ARG` for an
+  unaligned or untracked address; `pmm_vmm_alloc`/`pmm_vmm_free` plug it into
+  `VmmSpace` and count rejected frees in `bad_frees`.
+* In-kernel checks: map a PMM frame through `vmm_wx` with PMM-backed page
+  tables, then allocate every usable frame, fill each with its own pattern,
+  re-verify every pattern, re-run the ACPI checksums, the Multiboot parse and
+  the GPT module parse, and free everything back.
+
 ## Known limits
 
 * Not yet a higher-half kernel; `-mcmodel=kernel` would need PML4[511]/PDPT[510]
@@ -80,8 +104,11 @@ boot module (`-initrd` for mb1, `module2` for GRUB).
 * No AHCI/NVMe driver yet: discovery finds the controllers, but GPT is parsed
   from a boot module, not read from the drive.
 * PCI scan uses legacy port I/O only; the ECAM base is reported but not used.
-* `vmm_wx` takes frames from a caller-supplied allocator; there is no
-  physical memory manager built from the Multiboot memory map yet.
+* The PMM tracks frames below 4 GiB only (the extent of the direct map),
+  is single-CPU with no locking, and has no contiguous multi-frame
+  allocation yet (DMA rings and PRP lists will need it).
+* MB1 `config_table` has no defined size and is not reserved; ACPI-reclaim
+  memory is never reclaimed.
 * `cap_revoke` does not revoke capabilities derived from the revoked slot.
 * The NVMe builder needs a 4 KiB-aligned PRP1 and does not chain PRP lists
   (max 513 pages per command).

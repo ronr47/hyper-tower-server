@@ -12,6 +12,7 @@
 #include "ipc_cap.h"
 #include "discovery.h"
 #include "vmm_wx.h"
+#include "pmm.h"
 
 #define COM1             0x3F8u
 #define DEBUG_EXIT_PORT  0xF4u
@@ -72,6 +73,7 @@ extern uint8_t __text_start[];
 extern uint8_t __text_end[];
 extern uint8_t __rodata_start[];
 extern uint8_t __rodata_end[];
+extern uint8_t _kernel_start[];
 extern uint8_t _kernel_end[];
 
 void kernel_main(uint64_t magic, uint64_t info);
@@ -459,6 +461,8 @@ static bool find_boot_module(const DiscPhysView *v, uint64_t magic, uint64_t inf
     return false;
 }
 
+static uint64_t g_rsdp;   /* kept for the PMM checks */
+
 static void run_discovery(uint64_t magic, uint64_t info) {
     /* Window over the direct map. Page 0 is unmapped there too, so the window
      * starts at 0x1000: a read of the BIOS data area is refused, not a #PF. */
@@ -476,6 +480,7 @@ static void run_discovery(uint64_t magic, uint64_t info) {
         rsdp = disc_rsdp_scan_bios(&v);
         src = "BIOS scan";
     }
+    g_rsdp = rsdp;
     check(rsdp != 0, "ACPI RSDP located");
     serial_puts("       RSDP via ");
     serial_puts(src);
@@ -582,6 +587,129 @@ static void run_discovery(uint64_t magic, uint64_t info) {
     } else {
         serial_puts("       GPT: no boot module given, skipped\n");
     }
+}
+
+/* ---------------- pmm: frame allocator fed by the boot memory map ---------------- */
+static Pmm g_pmm;
+#define PMM_FILL_KEY 0x5A17C0DEF00DBEEFULL
+
+static bool pmm_none_usable(uint64_t start, uint64_t end) {
+    for (uint64_t pa = start & ~0xFFFULL; pa < end; pa += 4096u) {
+        if (pmm_is_usable(&g_pmm, pa)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void run_pmm_checks(uint64_t magic, uint64_t info) {
+    const DiscPhysView v = { (const uint8_t *)(uintptr_t)(HHDM_BASE + 0x1000u), 0x1000u,
+                             (1ULL << 32) - 0x1000u };
+    static PmmBootMap bm;
+    StatusCode st = pmm_parse_multiboot(&v, magic, info, &bm);
+    check(st == STATUS_OK && bm.nregions > 0, "PMM: boot memory map parsed (no entry dropped)");
+    if (st != STATUS_OK || bm.nreserved >= PMM_MAX_RESERVED) {
+        return;
+    }
+    const uint64_t ks = (uint64_t)(uintptr_t)_kernel_start, ke = (uint64_t)(uintptr_t)_kernel_end;
+    bm.reserved[bm.nreserved++] = (PmmSpan){ ks, ke };
+    const PmmConfig cfg = { HHDM_BASE, bm.regions, bm.nregions, bm.reserved, bm.nreserved, 1ULL << 32 };
+    st = pmm_init(&g_pmm, &cfg);
+    check(st == STATUS_OK && g_pmm.usable_count > 0, "PMM: bitmaps placed in free RAM");
+    if (st != STATUS_OK) {
+        return;
+    }
+    serial_puts("       PMM regions=");
+    serial_hex(bm.nregions);
+    serial_puts(" reserved_spans=");
+    serial_hex(bm.nreserved);
+    serial_puts(" usable_frames=");
+    serial_hex(g_pmm.usable_count);
+    serial_puts(" bitmap=");
+    serial_hex(g_pmm.bitmap_pa);
+    serial_puts("\n");
+
+    uint64_t ms = 0, me = 0;
+    bool have_mod = find_boot_module(&v, magic, info, &ms, &me);
+    check(pmm_none_usable(0, 0x100000) && pmm_none_usable(ks, ke) &&
+          pmm_none_usable(info, info + 8) && (g_rsdp == 0 || pmm_none_usable(g_rsdp, g_rsdp + 36)) &&
+          (!have_mod || pmm_none_usable(ms, me)) &&
+          pmm_none_usable(g_pmm.bitmap_pa, g_pmm.bitmap_pa + g_pmm.bitmap_bytes),
+          "PMM: low 1 MiB, kernel, boot info, RSDP, module and bitmaps not usable");
+    check(pmm_free(&g_pmm, ks) == STATUS_ERR_PERM && pmm_free(&g_pmm, 0) == STATUS_ERR_PERM &&
+          pmm_free(&g_pmm, g_pmm.bitmap_pa + 1) == STATUS_ERR_ARG,
+          "PMM: freeing kernel, frame 0 or an unaligned address is refused");
+
+    /* vmm_wx with page tables drawn from the PMM. */
+    const VmmSpace s = { read_cr3() & VMM_ADDR_MASK, HHDM_BASE, pmm_vmm_alloc, pmm_vmm_free,
+                         invlpg_addr, &g_pmm };
+    const uint64_t va = 0xFFFFC00000020000ULL;
+    uint64_t free0 = g_pmm.free_count;
+    uint64_t data = pmm_alloc(&g_pmm);
+    bool ok = data != 0 && vmm_map_4k(&s, va, data, VMM_PROT_W) == STATUS_OK &&
+              g_pmm.free_count == free0 - 4;
+    if (ok) {
+        *(volatile uint64_t *)(uintptr_t)va = 0x1234ABCDull;
+        ok = *(volatile uint64_t *)(uintptr_t)(HHDM_BASE + data) == 0x1234ABCDull;
+        uint64_t got = 0;
+        ok = vmm_unmap_4k(&s, va, &got) == STATUS_OK && got == data && ok;
+    }
+    ok = data != 0 && pmm_free(&g_pmm, data) == STATUS_OK && ok;
+    check(ok && g_pmm.free_count == free0 && g_pmm.bad_frees == 0,
+          "PMM: vmm_wx maps a PMM frame with PMM page tables, unmap returns all 4 frames");
+    check(pmm_free(&g_pmm, data) == STATUS_ERR_CORRUPT, "PMM: double free detected");
+
+    /* Take every frame and fill it. Frame word 0 links the list, the rest
+     * holds a per-frame pattern: a frame handed out twice, or one that
+     * overlaps live data, shows up below. */
+    uint64_t head = 0, n = 0;
+    for (uint64_t pa = pmm_alloc(&g_pmm); pa != 0; pa = pmm_alloc(&g_pmm)) {
+        volatile uint64_t *q = (volatile uint64_t *)(uintptr_t)(HHDM_BASE + pa);
+        q[0] = head;
+        for (unsigned i = 1; i < 512; i++) {
+            q[i] = pa ^ PMM_FILL_KEY ^ i;
+        }
+        head = pa;
+        n++;
+    }
+    check(n == free0 && g_pmm.free_count == 0 && pmm_alloc(&g_pmm) == 0,
+          "PMM: every usable frame allocated exactly once, then empty");
+    serial_puts("       PMM filled ");
+    serial_hex(n);
+    serial_puts(" frames\n");
+
+    ok = true;
+    for (uint64_t pa = head; pa != 0;) {
+        const volatile uint64_t *q = (const volatile uint64_t *)(uintptr_t)(HHDM_BASE + pa);
+        for (unsigned i = 1; i < 512; i++) {
+            ok = ok && q[i] == (pa ^ PMM_FILL_KEY ^ i);
+        }
+        pa = q[0];
+    }
+    check(ok, "PMM: every frame still holds its own pattern (no frame given twice)");
+
+    static DiscAcpiInfo acpi;
+    check(g_rsdp != 0 && disc_acpi_parse(&v, g_rsdp, &acpi) == STATUS_OK && acpi.table_count > 0 &&
+          acpi.bad_tables == 0,
+          "PMM: ACPI tables still pass checksums after filling all free RAM");
+    static PmmBootMap again;
+    check(pmm_parse_multiboot(&v, magic, info, &again) == STATUS_OK &&
+          again.nregions == bm.nregions && again.nreserved + 1u == bm.nreserved,
+          "PMM: Multiboot info and memory map intact after filling all free RAM");
+    if (have_mod) {
+        static DiscGptInfo gpt;
+        const uint8_t *img = disc_phys(&v, ms, me - ms);
+        check(img && disc_gpt_parse(img, me - ms, 512, &gpt) == STATUS_OK && gpt.backup_ok,
+              "PMM: GPT boot module intact after filling all free RAM");
+    }
+
+    ok = true;
+    for (uint64_t pa = head; pa != 0;) {
+        uint64_t next = ((const volatile uint64_t *)(uintptr_t)(HHDM_BASE + pa))[0];
+        ok = ok && pmm_free(&g_pmm, pa) == STATUS_OK;
+        pa = next;
+    }
+    check(ok && g_pmm.free_count == free0, "PMM: all frames freed back");
 }
 
 /* ---------------- Entry ---------------- */
@@ -697,6 +825,7 @@ void kernel_main(uint64_t magic, uint64_t info) {
 
     run_discovery(magic, info);
     run_vmm_checks();
+    run_pmm_checks(magic, info);
 
     serial_puts("       page faults taken (all expected): ");
     serial_hex(g_pf_count);
