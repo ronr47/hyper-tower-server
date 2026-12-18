@@ -12,7 +12,7 @@ st_sto="UNKNOWN"
 st_net="UNKNOWN"
 st_virt="UNKNOWN"
 st_fw="UNKNOWN"
-st_int="UNKNOWN"
+st_int="WARN"
 st_svc="UNKNOWN"
 st_bkp="UNKNOWN"
 
@@ -110,7 +110,7 @@ if [[ -r "$AIDE_LOG" ]]; then
         int_detail="last report is $(( aide_age_s / 3600 ))h old"
     fi
 else
-    int_detail="${AIDE_LOG} not readable"
+    int_detail="AIDE purged / no FIM configured"
 fi
 if systemctl is-failed --quiet dailyaidecheck.service; then
     st_int="FAIL"
