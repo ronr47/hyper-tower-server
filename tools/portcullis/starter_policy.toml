@@ -1,0 +1,37 @@
+# Portcullis policy. The first matching rule wins; a tool with no rule is refused.
+pinning = "first_use"       # or "review": a human must trust every tool definition
+exfiltration = "approve"    # or "deny" / "off": see the flags on the rules below
+log_arguments = false       # true records redacted arguments in the audit log
+
+[limits]
+calls_per_session = 1000
+calls_per_minute = 120
+identical_calls = 5         # more identical calls in a row than this is a stuck agent
+cost_per_session = 0        # budget in the unit used by each rule's `cost`; 0 = no budget
+
+# Flags describe what a tool does, so Portcullis can stop data theft by prompt injection:
+#   reads_untrusted  returns text an outsider could have written (web, email, issues)
+#   reads_private    returns data you would not publish (files, databases)
+#   sends_out        can carry data to somewhere outsiders can read
+# Once a session has done the first two, every `sends_out` call needs approval.
+
+[[rule]]
+tool = "read_file"
+action = "allow"
+reads_private = true
+  [[rule.check]]
+  arg = "path"
+  within = ["/tmp"]         # change to your project directory
+
+[[rule]]
+tool = "fetch"
+action = "allow"
+reads_untrusted = true
+sends_out = true
+  [[rule.check]]
+  arg = "url"
+  hosts = ["docs.python.org", "*.wikipedia.org"]
+
+[[rule]]
+tool = "write_*"
+action = "approve"
