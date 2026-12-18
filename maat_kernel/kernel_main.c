@@ -400,6 +400,13 @@ static void run_vmm_checks(void) {
     check(unmapped && g_vmm_live == 2 && pml4[384] == 0 &&
           vmm_query(&s, base, &qi) == STATUS_ERR_MAP,
           "vmm: unmap frees every table it created, PML4 slot cleared");
+
+    /* The CPU, not just the tables, must forget the mapping: the RW page at
+     * `base` was written above, so a stale TLB entry would let this through. */
+    before = g_pf_count;
+    probe_write((volatile uint8_t *)(uintptr_t)base);
+    check(g_pf_count == before + 1 && (g_last_pf_err & PF_ERR_P) == 0 && g_last_pf_cr2 == base,
+          "vmm: access after unmap faults not-present (TLB flushed)");
     vmm_pool_free(NULL, data_pa);
     vmm_pool_free(NULL, code_pa);
 }
