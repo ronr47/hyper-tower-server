@@ -28,6 +28,7 @@ boot module (`-initrd` for mb1, `module2` for GRUB).
 | `vmm_wx.c/.h` | 4 KiB map/unmap/query on the live page tables; W^X in the leaf, never widens shared entries, never replaces a mapping, frees only tables it created |
 | `pmm.c/.h` | 4 KiB frame allocator from the Multiboot 1/2 memory map; usable/free bitmaps, refuses reserved and double frees |
 | `ahci.c/.h` | polled AHCI driver: port discovery, IDENTIFY, LBA48 DMA read/write over scattered 4 KiB frames, error recovery |
+| `nvme.c/.h` | polled NVMe driver: reset/enable, admin queue, IDENTIFY, one I/O queue pair, PRP read/write/flush, controller shutdown |
 | `hw_spec.h` | packed hardware structs with static layout asserts, barriers, port I/O |
 | `libk.c` | `memset`/`memcpy`/`memmove`/`memcmp` (GCC may emit calls even when freestanding) |
 
@@ -115,20 +116,42 @@ boot module (`-initrd` for mb1, `module2` for GRUB).
   compared byte for byte with the GPT boot module and parsed as GPT; a
   pattern is written into partition 2, read back, and the sectors restored.
 
+## NVMe (`nvme`)
+
+* Registers through accessors (UC MMIO in the kernel, a fake controller in
+  `tests/nvme_test.c` that fetches SQEs from memory and posts CQEs with phase
+  tags). Init disables the controller first, programs AQA/ASQ/ACQ, enables
+  with 4 KiB pages, then IDENTIFY controller (model, MDTS, namespace count)
+  and namespace 1 (size, LBA format; metadata formats are refused), and
+  creates I/O queue pair 1.
+* Data buffers are frame lists: PRP1, PRP2 direct or a PRP list page; up to
+  64 frames per command, further capped by MDTS.
+* Every completion is matched by phase, command id and SQ id. An error status
+  is reported and the queue stays usable; a foreign completion or a command
+  that never completes marks the controller failed until re-initialised.
+* Kernel checks in all three boots: BAR0 mapped UC+NX through `vmm_wx` (OVMF
+  puts it at 768 GiB, outside the direct map), the whole namespace read into a
+  `pmm_alloc_contig` buffer, compared with the GPT boot module and parsed,
+  scattered PRP2/PRP-list reads, write/read-back/restore in partition 2,
+  flush, queue deletion and a normal controller shutdown (CC.SHN).
+  `run_qemu_test.sh` fails if `nvme.img` or `sata.img` differs from
+  `gpt.img` afterwards.
+
 ## Known limits
 
 * Not yet a higher-half kernel; `-mcmodel=kernel` would need PML4[511]/PDPT[510]
   and a split physical/virtual link.
 * 2 MiB–4 GiB is mapped write-back, including MMIO holes; device drivers must
   remap MMIO as UC before use.
-* No NVMe driver yet. AHCI is polled, single-slot, 512-byte sectors only,
-  and its timeouts count register polls, not wall time.
+* AHCI and NVMe are polled with one command in flight and no interrupts;
+  their timeouts count polls, not wall time. AHCI handles 512-byte sectors
+  only; NVMe uses namespace 1 and one I/O queue pair.
 * PCI scan uses legacy port I/O only; the ECAM base is reported but not used.
 * The PMM tracks frames below 4 GiB only (the extent of the direct map),
-  is single-CPU with no locking, and has no contiguous multi-frame
-  allocation yet (DMA rings and PRP lists will need it).
+  and is single-CPU with no locking; contiguous runs are found by a linear
+  scan.
 * MB1 `config_table` has no defined size and is not reserved; ACPI-reclaim
   memory is never reclaimed.
 * `cap_revoke` does not revoke capabilities derived from the revoked slot.
-* The NVMe builder needs a 4 KiB-aligned PRP1 and does not chain PRP lists
-  (max 513 pages per command).
+* `nvme_build_io_sqe` (storage_and_elf) and the NVMe driver both cap a
+  command at one PRP list page; neither chains lists.

@@ -14,6 +14,7 @@
 #include "vmm_wx.h"
 #include "pmm.h"
 #include "ahci.h"
+#include "nvme.h"
 
 #define COM1             0x3F8u
 #define DEBUG_EXIT_PORT  0xF4u
@@ -465,6 +466,8 @@ static bool find_boot_module(const DiscPhysView *v, uint64_t magic, uint64_t inf
 static uint64_t g_rsdp;   /* kept for the PMM checks */
 static DiscPciFunc g_ahci_fn;   /* first AHCI controller found by the PCI scan */
 static bool g_have_ahci;
+static DiscPciFunc g_nvme_fn;   /* first NVMe controller found by the PCI scan */
+static bool g_have_nvme;
 
 static void run_discovery(uint64_t magic, uint64_t info) {
     /* Window over the direct map. Page 0 is unmapped there too, so the window
@@ -553,6 +556,10 @@ static void run_discovery(uint64_t magic, uint64_t info) {
         serial_hex(((uint32_t)f->vendor_id << 16) | f->device_id);
         serial_puts(" class=");
         serial_hex(((uint32_t)f->class_code << 16) | ((uint32_t)f->subclass << 8) | f->prog_if);
+        if (f->storage_kind == DISC_STORAGE_NVME && !g_have_nvme) {
+            g_nvme_fn = *f;
+            g_have_nvme = true;
+        }
         if (f->storage_kind == DISC_STORAGE_AHCI && !g_have_ahci) {
             g_ahci_fn = *f;
             g_have_ahci = true;
@@ -871,6 +878,151 @@ static void run_ahci_checks(uint64_t magic, uint64_t info) {
           "AHCI: port stopped, mappings removed, every frame back in the PMM");
 }
 
+/* ---------------- NVMe: read namespace 1 through PRP lists into PMM frames ---------------- */
+#define NVME_BAR_VA    0xFFFFC00000300000ULL   /* PML4[384], UC mapping of BAR0 */
+#define NVME_DISK_MAX  1024u                   /* frames: namespaces up to 4 MiB are read whole */
+
+static void run_nvme_checks(uint64_t magic, uint64_t info) {
+    if (!g_have_nvme) {
+        serial_puts("       NVMe: no controller, skipped\n");
+        return;
+    }
+    const DiscPhysView v = { (const uint8_t *)(uintptr_t)(HHDM_BASE + 0x1000u), 0x1000u,
+                             (1ULL << 32) - 0x1000u };
+    const VmmSpace s = { read_cr3() & VMM_ADDR_MASK, HHDM_BASE, pmm_vmm_alloc, pmm_vmm_free,
+                         invlpg_addr, &g_pmm };
+    const uint64_t free0 = g_pmm.free_count;
+
+    const DiscPciFunc *f = &g_nvme_fn;
+    uint32_t cmdreg = disc_pci_port_read32(NULL, f->bus, f->dev, f->fn, 0x04);
+    disc_pci_port_write32(NULL, f->bus, f->dev, f->fn, 0x04, (cmdreg & 0xFFFFu) | 0x6u);
+
+    /* BAR0 may sit above 4 GiB (OVMF), outside the direct map: map it UC+NX. */
+    uint64_t bar_pages = (f->mmio_size + 4095u) / 4096u;
+    bool ok = bar_pages >= 2 && bar_pages <= 16;
+    uint64_t mapped_bar = 0;
+    for (; ok && mapped_bar < bar_pages; mapped_bar++) {
+        ok = vmm_map_4k(&s, NVME_BAR_VA + mapped_bar * 4096u, f->mmio_base + mapped_bar * 4096u,
+                        VMM_PROT_W | VMM_PROT_UC) == STATUS_OK;
+    }
+    if (!ok && mapped_bar) {
+        mapped_bar--;
+    }
+    VmmInfo qi;
+    check(ok && vmm_query(&s, NVME_BAR_VA, &qi) == STATUS_OK && qi.pa == f->mmio_base &&
+          qi.prot == (VMM_PROT_W | VMM_PROT_UC),
+          "NVMe: BAR0 mapped UC+NX through vmm_wx (works above 4 GiB)");
+
+    static NvmeCtrl nc;
+    nc = (NvmeCtrl){ 0 };
+    nc.regs = (NvmeRegs){ ahci_mmio_rd, ahci_mmio_wr, (void *)(uintptr_t)NVME_BAR_VA };
+    nc.hhdm = HHDM_BASE;
+    nc.spin_limit = 50000000u;
+    bool frames_ok = true;
+    for (unsigned i = 0; i < NVME_F_COUNT; i++) {
+        nc.frames[i] = pmm_alloc(&g_pmm);
+        frames_ok = frames_ok && nc.frames[i] != 0;
+    }
+    StatusCode st = ok && frames_ok ? nvme_init(&nc) : STATUS_ERR_NOMEM;
+    check(st == STATUS_OK && nc.ready && nc.lba_size == 512 && nc.nsze > 0,
+          "NVMe: controller enabled, IDENTIFY ctrl+ns, I/O queue pair created");
+    serial_puts("       NVMe model=\"");
+    serial_puts(nc.model);
+    serial_puts("\" mdts_bytes=");
+    serial_hex(nc.max_xfer);
+    serial_puts(" doorbell_stride=");
+    serial_hex(nc.db_stride);
+    serial_puts("\n");
+
+    /* Whole namespace into one physically contiguous run from the PMM. */
+    uint64_t bytes = st == STATUS_OK ? nc.nsze * nc.lba_size : 0;
+    uint64_t nframes = (bytes + 4095u) / 4096u;
+    uint64_t buf = (st == STATUS_OK && nframes <= NVME_DISK_MAX) ? pmm_alloc_contig(&g_pmm, nframes) : 0;
+    ok = buf != 0;
+    uint32_t per_cmd = nc.max_xfer / 4096u;
+    for (uint64_t i = 0; ok && i < nframes; i++) {
+        g_disk_frames[i] = buf + i * 4096u;
+    }
+    for (uint64_t i = 0; ok && i < nframes; i += per_cmd) {
+        uint32_t n = (uint32_t)(nframes - i < per_cmd ? nframes - i : per_cmd);
+        ok = nvme_rw(&nc, i * 8u, n * 8u, &g_disk_frames[i], n, false) == STATUS_OK;
+    }
+    check(ok, "NVMe: whole namespace read by PRP-list DMA into a pmm_alloc_contig buffer");
+
+    const volatile uint8_t *disk = (const volatile uint8_t *)(uintptr_t)(HHDM_BASE + buf);
+    uint64_t ms = 0, me = 0;
+    const uint8_t *mod = find_boot_module(&v, magic, info, &ms, &me) ? disc_phys(&v, ms, me - ms) : NULL;
+    check(ok && mod && me - ms == bytes && bytes_equal(disk, mod, bytes),
+          "NVMe: namespace contents equal the GPT boot module byte for byte");
+    static DiscGptInfo gpt;
+    st = ok ? disc_gpt_parse((const uint8_t *)(uintptr_t)(HHDM_BASE + buf), bytes, 512, &gpt)
+            : STATUS_ERR_ARG;
+    check(st == STATUS_OK && gpt.backup_ok && gpt.recorded >= 2,
+          "NVMe: GPT parsed from the namespace (headers, CRCs, backup)");
+
+    /* Scattered frames: 2 (PRP2 direct) and 3 (PRP list), in reverse order. */
+    uint64_t sc[3] = { pmm_alloc(&g_pmm), pmm_alloc(&g_pmm), pmm_alloc(&g_pmm) };
+    ok = st == STATUS_OK && sc[0] && sc[1] && sc[2];
+    uint64_t rev3[3] = { sc[2], sc[0], sc[1] }, rev2[2] = { sc[1], sc[0] };
+    ok = ok && nvme_rw(&nc, 0, 24, rev3, 3, false) == STATUS_OK;
+    for (unsigned i = 0; ok && i < 3; i++) {
+        ok = bytes_equal((const volatile uint8_t *)(uintptr_t)(HHDM_BASE + rev3[i]), disk + i * 4096u, 4096u);
+    }
+    ok = ok && nvme_rw(&nc, 8, 16, rev2, 2, false) == STATUS_OK &&
+         bytes_equal((const volatile uint8_t *)(uintptr_t)(HHDM_BASE + rev2[0]), disk + 4096u, 4096u) &&
+         bytes_equal((const volatile uint8_t *)(uintptr_t)(HHDM_BASE + rev2[1]), disk + 8192u, 4096u);
+    check(ok, "NVMe: scattered reads via PRP2 and PRP list match the contiguous copy");
+
+    /* Write a pattern into partition 2, read back, restore, flush. */
+    ok = st == STATUS_OK && sc[0] && sc[1];
+    uint64_t lba = ok ? (gpt.parts[1].first_lba + 7u) & ~7ULL : 0;
+    ok = ok && lba + 8u <= gpt.parts[1].last_lba + 1u;
+    if (ok) {
+        volatile uint64_t *pat = (volatile uint64_t *)(uintptr_t)(HHDM_BASE + sc[0]);
+        for (unsigned i = 0; i < 512; i++) {
+            pat[i] = 0x4E564D4500000000ULL | i;
+        }
+        uint64_t orig = g_disk_frames[lba / 8u];
+        ok = nvme_rw(&nc, lba, 8, &sc[0], 1, true) == STATUS_OK &&
+             nvme_rw(&nc, lba, 8, &sc[1], 1, false) == STATUS_OK &&
+             bytes_equal((const volatile uint8_t *)(uintptr_t)(HHDM_BASE + sc[1]),
+                         (const volatile uint8_t *)pat, 4096u) &&
+             nvme_rw(&nc, lba, 8, &orig, 1, true) == STATUS_OK &&
+             nvme_rw(&nc, lba, 8, &sc[1], 1, false) == STATUS_OK &&
+             bytes_equal((const volatile uint8_t *)(uintptr_t)(HHDM_BASE + sc[1]),
+                         disk + lba * 512u, 4096u) &&
+             nvme_flush(&nc) == STATUS_OK;
+    }
+    check(ok, "NVMe: write to partition 2 reads back, original restored, flushed");
+    check(nc.nsze == 0 || nvme_rw(&nc, nc.nsze, 1, &sc[1], 1, false) == STATUS_ERR_OVERFLOW,
+          "NVMe: read past the end of the namespace refused before the doorbell");
+
+    serial_puts("       NVME_GPT blocks=");
+    serial_hex(nc.nsze);
+    serial_puts(" lba_size=");
+    serial_hex(nc.lba_size);
+    serial_puts(" partitions=");
+    serial_hex(st == STATUS_OK ? gpt.used_count : 0);
+    serial_puts("\n");
+
+    /* Tear down: delete queues, shut down, unmap, give every frame back. */
+    ok = nvme_shutdown(&nc) == STATUS_OK && !nc.ready;
+    for (uint64_t i = 0; i < mapped_bar; i++) {
+        ok = vmm_unmap_4k(&s, NVME_BAR_VA + i * 4096u, NULL) == STATUS_OK && ok;
+    }
+    if (buf) {
+        ok = pmm_free_contig(&g_pmm, buf, nframes) == STATUS_OK && ok;
+    }
+    for (unsigned i = 0; i < 3; i++) {
+        ok = (sc[i] == 0 || pmm_free(&g_pmm, sc[i]) == STATUS_OK) && ok;
+    }
+    for (unsigned i = 0; i < NVME_F_COUNT; i++) {
+        ok = (nc.frames[i] == 0 || pmm_free(&g_pmm, nc.frames[i]) == STATUS_OK) && ok;
+    }
+    check(ok && g_pmm.free_count == free0 && g_pmm.bad_frees == 0,
+          "NVMe: queues deleted, controller shut down, every frame back in the PMM");
+}
+
 /* ---------------- Entry ---------------- */
 void kernel_main(uint64_t magic, uint64_t info) {
     serial_init();
@@ -986,6 +1138,7 @@ void kernel_main(uint64_t magic, uint64_t info) {
     run_vmm_checks();
     run_pmm_checks(magic, info);
     run_ahci_checks(magic, info);
+    run_nvme_checks(magic, info);
 
     serial_puts("       page faults taken (all expected): ");
     serial_hex(g_pf_count);
