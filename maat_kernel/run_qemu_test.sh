@@ -2,8 +2,11 @@
 # Boot the kernel under QEMU (TCG) and require every in-kernel check to pass.
 #   mb1: QEMU's built-in Multiboot v1 loader (-kernel build/kernel32.elf)
 #   mb2: GRUB (multiboot2) from an ISO, if grub-mkrescue + i386-pc modules exist
+#   q35: Multiboot v1 on the q35 machine (built-in AHCI, PCIe ECAM via MCFG)
+# Every case attaches an NVMe drive and passes a 4 MiB GPT image as the first
+# boot module, and must report the discovery lines named in run_case.
 # Pass = QEMU exit status 33 (isa-debug-exit code 0x10) and the PASS banner.
-# Usage: ./run_qemu_test.sh [mb1|mb2|all]   (default: all)
+# Usage: ./run_qemu_test.sh [mb1|mb2|q35|all]   (default: all)
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -11,23 +14,33 @@ MODE="${1:-all}"
 OUT=build
 TIMEOUT_S=120
 [ -f "$OUT/kernel.elf" ] || ./build_and_audit.sh >/dev/null
+tests/make_gpt_image.sh "$OUT/gpt.img"
+cp "$OUT/gpt.img" "$OUT/nvme.img"
+NVME=(-drive "if=none,id=nv0,format=raw,file=$OUT/nvme.img" -device nvme,serial=maat0,drive=nv0)
 
 QEMU_COMMON=(-accel tcg -cpu max -m 256M -display none -no-reboot
              -serial "file:/dev/stdout" -monitor none
              -device isa-debug-exit,iobase=0xf4,iosize=0x04)
 
+# run_case NAME "REQUIRED_PATTERN ..." QEMU_ARGS...
 run_case() {
     local name="$1"; shift
+    local required="$1"; shift
     local log="$OUT/serial_${name}.log"
     set +e
     timeout "$TIMEOUT_S" qemu-system-x86_64 "${QEMU_COMMON[@]}" "$@" >"$log" 2>"$OUT/qemu_${name}.err"
     local rc=$?
     set -e
     tr -d '\r' <"$log"
-    if [ "$rc" -eq 33 ] && grep -q "MAAT: ALL CHECKS PASSED" "$log"; then
+    local missing=""
+    for pat in "MAAT: ALL CHECKS PASSED" $required; do
+        grep -q -- "$pat" "$log" || missing="$missing '$pat'"
+    done
+    if [ "$rc" -eq 33 ] && [ -z "$missing" ]; then
         echo "== $name: PASS (qemu exit $rc)"
         return 0
     fi
+    [ -z "$missing" ] || echo "   missing from serial log:$missing"
     echo "== $name: FAIL (qemu exit $rc; 33 = pass, 35 = check failed, 0 = triple fault/reset, 124 = timeout)"
     sed 's/^/   qemu: /' "$OUT/qemu_${name}.err" | head -20
     return 1
@@ -35,7 +48,13 @@ run_case() {
 
 status=0
 if [ "$MODE" = mb1 ] || [ "$MODE" = all ]; then
-    run_case mb1 -kernel "$OUT/kernel32.elf" || status=1
+    run_case mb1 "DISC_NVMe DISC_GPT" -kernel "$OUT/kernel32.elf" -initrd "$OUT/gpt.img" "${NVME[@]}" \
+        || status=1
+fi
+
+if [ "$MODE" = q35 ] || [ "$MODE" = all ]; then
+    run_case q35 "DISC_NVMe DISC_AHCI DISC_ECAM DISC_GPT" -machine q35 \
+        -kernel "$OUT/kernel32.elf" -initrd "$OUT/gpt.img" "${NVME[@]}" || status=1
 fi
 
 if [ "$MODE" = mb2 ] || [ "$MODE" = all ]; then
@@ -55,14 +74,15 @@ if [ "$MODE" = mb2 ] || [ "$MODE" = all ]; then
         rm -rf "$iso_root"
         mkdir -p "$iso_root/boot/grub"
         cp "$OUT/kernel.elf" "$iso_root/boot/kernel.elf"
+        cp "$OUT/gpt.img" "$iso_root/boot/gpt.img"
         printf '%s\n' 'set timeout=0' 'set default=0' \
-            'menuentry "maat multiboot2" {' '    multiboot2 /boot/kernel.elf' '    boot' '}' \
+            'menuentry "maat multiboot2" {' '    multiboot2 /boot/kernel.elf' '    module2 /boot/gpt.img' '    boot' '}' \
             >"$iso_root/boot/grub/grub.cfg"
         grub-mkrescue -d "/usr/lib/grub/$grub_platform" -o "$OUT/maat.iso" "$iso_root" \
             >"$OUT/grub-mkrescue.log" 2>&1 \
             || { echo "grub-mkrescue failed:"; cat "$OUT/grub-mkrescue.log"; exit 1; }
         echo "== mb2: GRUB platform $grub_platform"
-        run_case mb2 "${fw_args[@]}" -cdrom "$OUT/maat.iso" -boot d || status=1
+        run_case mb2 "DISC_NVMe DISC_GPT" "${fw_args[@]}" "${NVME[@]}" -cdrom "$OUT/maat.iso" -boot d || status=1
     else
         echo "== mb2: SKIPPED (need grub-mkrescue with i386-pc, or x86_64-efi + OVMF)"
     fi

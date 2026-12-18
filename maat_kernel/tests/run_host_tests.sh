@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
-# Hosted unit tests for storage_and_elf.c and ipc_cap.c under ASan + UBSan.
+# Hosted unit tests for storage_and_elf.c, ipc_cap.c and discovery.c under ASan + UBSan.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p build
-gcc -std=c11 -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all \
-    -Wall -Wextra -Wshadow -Werror \
-    tests/host_test.c storage_and_elf.c ipc_cap.c -o build/host_test
+SAN=(-std=c11 -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all
+     -Wall -Wextra -Wshadow -Werror)
+gcc "${SAN[@]}" tests/host_test.c storage_and_elf.c ipc_cap.c -o build/host_test
 ./build/host_test
+tests/make_gpt_image.sh build/gpt_test.img
+gcc "${SAN[@]}" tests/discovery_test.c discovery.c storage_and_elf.c -o build/discovery_test
+./build/discovery_test build/gpt_test.img

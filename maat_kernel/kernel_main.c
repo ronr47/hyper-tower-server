@@ -10,6 +10,7 @@
  */
 #include "storage_and_elf.h"
 #include "ipc_cap.h"
+#include "discovery.h"
 
 #define COM1             0x3F8u
 #define DEBUG_EXIT_PORT  0xF4u
@@ -21,6 +22,7 @@
 #define MB2_BOOT_MAGIC   0x36D76289u
 
 #define MSR_EFER         0xC0000080u
+#define MSR_APIC_BASE    0x1Bu
 #define EFER_LME         (1ULL << 8)
 #define EFER_LMA         (1ULL << 10)
 #define EFER_NXE         (1ULL << 11)
@@ -294,6 +296,179 @@ static void probe_exec(void *code) {
     g_expect_exec_fault = 0;
 }
 
+/* ---------------- Runtime discovery: ACPI, PCI, GPT ---------------- */
+static void serial_sig(const char *s) {
+    for (int i = 0; i < 4 && s[i]; i++) {
+        serial_putc(s[i]);
+    }
+}
+
+static uint32_t mem_rd32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+/* First boot module [start, end) from Multiboot 1 (flags bit 3) or 2 (tag 3). */
+static bool find_boot_module(const DiscPhysView *v, uint64_t magic, uint64_t info,
+                             uint64_t *start, uint64_t *end) {
+    if (magic == MB1_BOOT_MAGIC) {
+        const uint8_t *mbi = disc_phys(v, info, 32);
+        if (!mbi || !(mem_rd32(mbi) & (1u << 3)) || mem_rd32(mbi + 20) == 0) {
+            return false;
+        }
+        const uint8_t *mod = disc_phys(v, mem_rd32(mbi + 24), 16);
+        if (!mod) {
+            return false;
+        }
+        *start = mem_rd32(mod);
+        *end = mem_rd32(mod + 4);
+        return *end > *start;
+    }
+    const uint8_t *head = disc_phys(v, info, 8);
+    uint32_t total = head ? mem_rd32(head) : 0;
+    const uint8_t *mb = (total >= 16u && total <= (1u << 20)) ? disc_phys(v, info, total) : NULL;
+    if (!mb) {
+        return false;
+    }
+    for (uint32_t off = 8; off + 8u <= total;) {
+        uint32_t type = mem_rd32(mb + off), size = mem_rd32(mb + off + 4);
+        if (type == 0 || size < 8u || size > total - off) {
+            break;
+        }
+        if (type == 3 && size >= 16u) {
+            *start = mem_rd32(mb + off + 8);
+            *end = mem_rd32(mb + off + 12);
+            return *end > *start;
+        }
+        off += (size + 7u) & ~7u;
+    }
+    return false;
+}
+
+static void run_discovery(uint64_t magic, uint64_t info) {
+    /* Window over the direct map. Page 0 is unmapped there too, so the window
+     * starts at 0x1000: a read of the BIOS data area is refused, not a #PF. */
+    const DiscPhysView v = { (const uint8_t *)(uintptr_t)(HHDM_BASE + 0x1000u), 0x1000u,
+                             (1ULL << 32) - 0x1000u };
+
+    /* ACPI */
+    uint64_t rsdp = 0;
+    const char *src = "none";
+    if (magic == MB2_BOOT_MAGIC) {
+        rsdp = disc_rsdp_from_mb2(&v, info);
+        src = "multiboot2 tag";
+    }
+    if (!rsdp) {
+        rsdp = disc_rsdp_scan_bios(&v);
+        src = "BIOS scan";
+    }
+    check(rsdp != 0, "ACPI RSDP located");
+    serial_puts("       RSDP via ");
+    serial_puts(src);
+    serial_puts(" at ");
+    serial_hex(rsdp);
+    serial_puts("\n");
+
+    static DiscAcpiInfo acpi;
+    StatusCode st = disc_acpi_parse(&v, rsdp, &acpi);
+    check(st == STATUS_OK && acpi.table_count > 0 && acpi.bad_tables == 0,
+          "ACPI root table and every SDT pass length + checksum");
+    serial_puts("       ACPI rev ");
+    serial_hex(acpi.revision);
+    serial_puts(acpi.used_xsdt ? " XSDT:" : " RSDT:");
+    for (uint32_t i = 0; i < acpi.table_count && i < DISC_MAX_TABLES; i++) {
+        serial_putc(' ');
+        serial_sig(acpi.tables[i]);
+    }
+    serial_puts("\n");
+
+    uint64_t apic_msr = rdmsr(MSR_APIC_BASE) & 0x000FFFFFFFFFF000ULL;
+    check(acpi.has_madt && acpi.lapic_base == apic_msr, "MADT LAPIC base == IA32_APIC_BASE MSR");
+    check(acpi.cpu_count >= 1 && acpi.ioapic_count >= 1, "MADT lists >= 1 CPU and >= 1 IOAPIC");
+    serial_puts("       DISC_LAPIC=");
+    serial_hex(acpi.lapic_base);
+    serial_puts(" CPUs=");
+    serial_hex(acpi.cpu_count);
+    for (uint32_t i = 0; i < acpi.ioapic_count && i < DISC_MAX_IOAPICS; i++) {
+        serial_puts(" IOAPIC=");
+        serial_hex(acpi.ioapics[i].base);
+    }
+    serial_puts("\n");
+    if (acpi.has_hpet) {
+        serial_puts("       DISC_HPET=");
+        serial_hex(acpi.hpet_base);
+        serial_puts("\n");
+    }
+    for (uint32_t i = 0; i < acpi.ecam_count && i < DISC_MAX_ECAM; i++) {
+        check((acpi.ecam[i].base & 0xFFFFFu) == 0 && acpi.ecam[i].start_bus <= acpi.ecam[i].end_bus,
+              "MCFG ECAM window 1 MiB aligned, bus range ordered");
+        serial_puts("       DISC_ECAM=");
+        serial_hex(acpi.ecam[i].base);
+        serial_puts(" buses ");
+        serial_hex(acpi.ecam[i].start_bus);
+        serial_puts("-");
+        serial_hex(acpi.ecam[i].end_bus);
+        serial_puts("\n");
+    }
+
+    /* PCI */
+    static DiscPciInfo pci;
+    const DiscPciAccess acc = { disc_pci_port_read32, disc_pci_port_write32, NULL };
+    st = disc_pci_scan(&acc, 255, &pci);
+    check(st == STATUS_OK && pci.count >= 1 && pci.funcs[0].bus == 0 && pci.funcs[0].dev == 0 &&
+          pci.funcs[0].class_code == 0x06u && pci.funcs[0].subclass == 0x00u,
+          "PCI scan finds host bridge at 00:00.0");
+    bool bars_ok = true;
+    for (uint32_t i = 0; i < pci.count; i++) {
+        const DiscPciFunc *f = &pci.funcs[i];
+        serial_puts("       PCI ");
+        serial_hex(f->bus);
+        serial_puts(":");
+        serial_hex(f->dev);
+        serial_puts(".");
+        serial_hex(f->fn);
+        serial_puts(" id=");
+        serial_hex(((uint32_t)f->vendor_id << 16) | f->device_id);
+        serial_puts(" class=");
+        serial_hex(((uint32_t)f->class_code << 16) | ((uint32_t)f->subclass << 8) | f->prog_if);
+        if (f->storage_kind != DISC_STORAGE_NONE) {
+            serial_puts(f->storage_kind == DISC_STORAGE_NVME ? " DISC_NVMe" : " DISC_AHCI");
+            serial_puts(" bar=");
+            serial_hex(f->mmio_base);
+            serial_puts(" size=");
+            serial_hex(f->mmio_size);
+            uint64_t sz = f->mmio_size;
+            if (f->mmio_base == 0 || sz < 0x1000u || (sz & (sz - 1u)) != 0 ||
+                (f->mmio_base & (sz - 1u)) != 0) {
+                bars_ok = false;
+            }
+        }
+        serial_puts("\n");
+    }
+    check(bars_ok, "storage BARs assigned, power-of-two sized, naturally aligned");
+
+    /* GPT, from a disk image passed as the first boot module */
+    uint64_t ms = 0, me = 0;
+    if (find_boot_module(&v, magic, info, &ms, &me)) {
+        const uint8_t *img = disc_phys(&v, ms, me - ms);
+        static DiscGptInfo gpt;
+        st = img ? disc_gpt_parse(img, me - ms, 512, &gpt) : STATUS_ERR_ARG;
+        check(st == STATUS_OK && gpt.used_count >= 1 && gpt.backup_ok,
+              "GPT module: headers, entry CRC, bounds and backup valid");
+        serial_puts("       DISC_GPT partitions=");
+        serial_hex(gpt.used_count);
+        for (uint32_t i = 0; i < gpt.recorded; i++) {
+            serial_puts(" [");
+            serial_hex(gpt.parts[i].first_lba);
+            serial_puts("-");
+            serial_hex(gpt.parts[i].last_lba);
+            serial_puts("]");
+        }
+        serial_puts("\n");
+    } else {
+        serial_puts("       GPT: no boot module given, skipped\n");
+    }
+}
+
 /* ---------------- Entry ---------------- */
 void kernel_main(uint64_t magic, uint64_t info) {
     serial_init();
@@ -404,6 +579,8 @@ void kernel_main(uint64_t magic, uint64_t info) {
     check(ipc_recv(&ring, &root_caps, 0, &got) == IPC_OK && got.badge == 0xD12117E2u &&
           got.opcode == 0x52454144u && got.arg0 == 2048,
           "supervisor receives message stamped with driver badge");
+
+    run_discovery(magic, info);
 
     serial_puts("       page faults taken (all expected): ");
     serial_hex(g_pf_count);
