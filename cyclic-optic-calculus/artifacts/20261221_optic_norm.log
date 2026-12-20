@@ -1,0 +1,20 @@
+{
+  "canonical_key": "NODES[n_pub:Pub:san=0:w=1:e;n_sec:Sec:san=0:w=1:_BOT_]|EDGES[n_sec->n_pub]|SINKS[n_pub]",
+  "horizon": 2,
+  "nodes": {
+    "n_pub": {
+      "absorption_rank": null,
+      "normal_form": "e",
+      "steps": []
+    },
+    "n_sec": {
+      "absorption_rank": 1,
+      "normal_form": "_BOT_",
+      "steps": [
+        "R2:loop_horizon(3>2->BOT)"
+      ]
+    }
+  },
+  "non_interference_pass": true,
+  "violations": []
+}

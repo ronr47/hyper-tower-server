@@ -1,0 +1,13 @@
+{
+  "theorem": "T-02",
+  "horizon": 2,
+  "diagram": {
+    "nodes": [
+      {"id": "sec_1", "channel": "Sec", "sanitized": false, "residual": {"kind": "loop", "step_index": 3, "body": {"kind": "atom", "name": "a"}}},
+      {"id": "pub_out", "channel": "Pub", "sanitized": false, "residual": {"kind": "atom", "name": "e"}}
+    ],
+    "edges": [["sec_1", "pub_out"]],
+    "sinks": ["pub_out"]
+  },
+  "expected_pass": true
+}

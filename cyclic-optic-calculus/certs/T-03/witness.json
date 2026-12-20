@@ -1,0 +1,8 @@
+{
+  "theorem": "T-03",
+  "term": {"kind": "loop", "step_index": 3, "body": {"kind": "atom", "name": "a"}},
+  "horizon_low": 2,
+  "horizon_high": 5,
+  "expected_rank_low": 1,
+  "expected_rank_high": null
+}
