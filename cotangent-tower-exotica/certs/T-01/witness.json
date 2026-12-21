@@ -1,0 +1,10 @@
+{
+  "theorem": "T-01",
+  "prime": 3,
+  "generators": 2,
+  "relations": [[0, 1], [1, 0]],
+  "nilpotency": 2,
+  "expected_cycle_count": 1,
+  "expected_obstruction_mod_p": 2,
+  "expected_liftable": false
+}

@@ -1,0 +1,4 @@
+status=UNAVAILABLE
+tool=lean/lake
+target=proofs/lean/Exotica.lean
+note=Lean 4 toolchain not installed in PATH on Dellamarie; proofs remain uncompiled text fragments.

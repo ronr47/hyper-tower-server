@@ -1,0 +1,10 @@
+{
+  "theorem": "T-02",
+  "prime": 2,
+  "generators": 3,
+  "relations": [[0, 1], [1, 0], [1, 2]],
+  "nilpotency": 3,
+  "expected_locked_cycles": 1,
+  "expected_bimod_obs_mod_p": 1,
+  "expected_char2_syzygy_blocked": true
+}
