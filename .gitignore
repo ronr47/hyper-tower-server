@@ -56,3 +56,9 @@ native_high_performance/native_high_performance
 /superpc_audit_out/
 /repository.sha256
 maat_cognitive_kernel/target/
+
+# Local probe/gate binaries
+arena_pulse_probe
+ingress_gateway
+sforge-loop
+sforge_gate_cli
