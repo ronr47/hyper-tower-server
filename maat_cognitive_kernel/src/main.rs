@@ -1,10 +1,26 @@
-mod free_energy; mod ltc_ode; mod hdc_memory;
-use free_energy::FreeEnergyState; use ltc_ode::{LtcCell, TernaryWeight}; use hdc_memory::TritVec;
+mod free_energy;
+mod hdc_memory;
+mod ltc_ode;
+
+use free_energy::ActiveInferenceState;
+use hdc_memory::HolographicMemory;
+use ltc_ode::LtcNetwork;
+
 fn main() {
-    let mut fe = FreeEnergyState { mu: 0.0, precision: 1.6, tau: 1.25 };
-    let mut ltc = LtcCell { x: 0.0, tau: 1.2, leak_reversal: 0.5 };
-    let a = TritVec::seeded(1); let b = TritVec::seeded(2); let bound = a.bind(&b);
-    let (eps, fval) = fe.step(0.75, 0.05);
-    ltc.integrate(eps, TernaryWeight::Pos, 0.05);
-    println!("mu={:.4} eps={:.4} F={:.4} ltc_x={:.4} sim={:.4}", fe.mu, eps, fval, ltc.x, bound.cosine_sim(&a));
+    let mut ai = ActiveInferenceState::new(0.0, 1.25);
+    let mut ltc = LtcNetwork::new(16, 1.6);
+    let k = HolographicMemory::pseudo_random(42);
+    let v = HolographicMemory::pseudo_random(1337);
+    let bound = k.bind(&v);
+    for step in 0..10 {
+        let obs = 0.5 * (step as f64 * 0.3).sin();
+        ai.step(obs, 0.03);
+        ltc.step_ode(&[obs; 16], 0.03);
+    }
+    println!(
+        "F={:.4} MU={:.4} HDC_SIM={:.4}",
+        ai.free_energy,
+        ai.mu,
+        bound.bind(&k).cosine_similarity(&v)
+    );
 }

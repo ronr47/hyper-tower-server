@@ -1,14 +1,72 @@
-#[allow(dead_code)] #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub enum TernaryWeight { Neg = -1, Zero = 0, Pos = 1 }
-pub struct LtcCell { pub x: f64, pub tau: f64, pub leak_reversal: f64 }
-impl LtcCell {
-    pub fn integrate(&mut self, input: f64, weight: TernaryWeight, dt: f64) {
-        let w = match weight { TernaryWeight::Neg => -1.0, TernaryWeight::Zero => 0.0, TernaryWeight::Pos => 1.0 };
-        let f = 1.0 / (1.0 + (-(w * input + self.x)).exp());
-        self.x += dt * (-(1.0 / self.tau + f) * self.x + f * self.leak_reversal);
+#[derive(Clone, Debug)]
+pub struct LtcNetwork {
+    pub state: Vec<f64>,
+    pub tau: f64,
+    pub leak: f64,
+    pub ternary_weights: Vec<i8>,
+    pub hebb_slow: Vec<f64>,
+}
+
+impl LtcNetwork {
+    pub fn new(n: usize, tau: f64) -> Self {
+        let mut ternary_weights = vec![0i8; n * n];
+        for i in 0..n {
+            for j in 0..n {
+                if i == j {
+                    ternary_weights[i * n + j] = 1;
+                } else if (i + j) % 5 == 0 {
+                    ternary_weights[i * n + j] = -1;
+                }
+            }
+        }
+        Self {
+            state: vec![0.0; n],
+            tau,
+            leak: 0.1,
+            ternary_weights,
+            hebb_slow: vec![0.0; n * n],
+        }
+    }
+
+    pub fn step_ode(&mut self, input: &[f64], dt: f64) {
+        let n = self.state.len();
+        let mut next = vec![0.0; n];
+        for i in 0..n {
+            let mut syn = 0.0;
+            for j in 0..n {
+                syn += (self.ternary_weights[i * n + j] as f64) * self.state[j];
+            }
+            let inp = input.get(i).copied().unwrap_or(0.0);
+            let f_gate = 1.0 / (1.0 + (-(syn + inp)).exp());
+            let dx = -((1.0 / self.tau + f_gate) * self.state[i]) + f_gate * 0.8;
+            next[i] = (self.state[i] + dt * dx).clamp(-1.0, 1.0);
+        }
+        self.hebbian_consolidate(&next, 0.02);
+        self.state = next;
+    }
+
+    pub fn hebbian_consolidate(&mut self, y: &[f64], eta: f64) {
+        let n = self.state.len();
+        for i in 0..n {
+            for j in 0..n {
+                let dw = eta * y[i] * self.state[j];
+                self.hebb_slow[i * n + j] = 0.99 * self.hebb_slow[i * n + j] + dw;
+            }
+        }
     }
 }
-#[cfg(test)] mod tests { use super::*; #[test] fn ltc_remains_bounded() {
-    let mut c = LtcCell { x: 0.0, tau: 1.2, leak_reversal: 0.5 };
-    for _ in 0..200 { c.integrate(1.5, TernaryWeight::Pos, 0.02); }
-    assert!(c.x.is_finite() && c.x.abs() < 2.0);
-} }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ltc_remains_bounded_under_drive() {
+        let mut net = LtcNetwork::new(8, 1.5);
+        let inp = vec![1.0; 8];
+        for _ in 0..200 {
+            net.step_ode(&inp, 0.02);
+        }
+        assert!(net.state.iter().all(|v| v.is_finite() && v.abs() <= 1.0));
+    }
+}

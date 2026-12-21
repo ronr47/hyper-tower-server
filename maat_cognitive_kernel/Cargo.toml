@@ -1,6 +1,8 @@
 [package]
-name = "maat-cognitive-kernel"
+name = "maat_cognitive_kernel"
 version = "0.1.0"
 edition = "2021"
+
 [dependencies]
+
 [workspace]
