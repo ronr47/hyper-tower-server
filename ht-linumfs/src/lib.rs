@@ -38,6 +38,27 @@ pub const INODE_FILE: u32 = 1;
 pub const INODE_DIR: u32 = 2;
 pub const ROOT_PARENT: u32 = u32::MAX;
 const INODES_PER_BLOCK: usize = BLOCK_SIZE / 64;
+/// Offset inside Block 0 where HTLFS.02 stores the 32-byte SHA-256 Merkle root.
+pub const MERKLE_OFFSET: usize = 64;
+
+fn compute_merkle_v2(entries: &[LinumInodeV2], name_pool: &[u8]) -> [u8; 32] {
+    let leaves: Vec<[u8; 32]> = entries
+        .iter()
+        .map(|e| {
+            let noff = e.name_off as usize;
+            let nend = noff.saturating_add(e.name_len as usize).min(name_pool.len());
+            let mut h = sha256::Sha256::new();
+            h.update(&name_pool[noff..nend]);
+            h.update(&e.parent_inode.to_le_bytes());
+            h.update(&e.kind.to_le_bytes());
+            h.update(&e.byte_offset.to_le_bytes());
+            h.update(&e.byte_size.to_le_bytes());
+            h.update(&e.fnv1a_64.to_le_bytes());
+            h.finalize()
+        })
+        .collect();
+    sha256::merkle_root(&leaves)
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -502,9 +523,12 @@ pub fn forge_image_v2(out_path: &Path, inputs: &[&Path]) -> Result<(), String> {
     // Stream image directly to disk: superblock -> inode table -> name pool -> unique extents
     let mut out =
         File::create(out_path).map_err(|e| format!("create {}: {}", out_path.display(), e))?;
+    let merkle = compute_merkle_v2(&disk_inodes, &name_pool);
     out.write_all(struct_as_bytes(&sb))
         .map_err(|e| format!("write superblock: {e}"))?;
-    write_zero_pad(&mut out, (BLOCK_SIZE - size_of::<LinumSuper>()) as u64)?;
+    out.write_all(&merkle)
+        .map_err(|e| format!("write merkle root: {e}"))?;
+    write_zero_pad(&mut out, (BLOCK_SIZE - size_of::<LinumSuper>() - 32) as u64)?;
 
     for inode in &disk_inodes {
         out.write_all(struct_as_bytes(inode))
@@ -680,6 +704,17 @@ fn read_image_v2_stream(sb: LinumSuper, f: &mut File, img_len: u64) -> Result<Im
         }
         raw_inodes.push(inode);
         names.push(base);
+    }
+
+    let mut stored_merkle = [0u8; 32];
+    read_exact_at(f, MERKLE_OFFSET as u64, &mut stored_merkle)?;
+    let computed_merkle = compute_merkle_v2(&raw_inodes, &pool_slice);
+    if stored_merkle != computed_merkle {
+        return Err(format!(
+            "Block 0 MERKLE-SHA256 mismatch (stored={}, computed={})",
+            sha256::hex32(&stored_merkle),
+            sha256::hex32(&computed_merkle)
+        ));
     }
 
     let mut full_paths = Vec::with_capacity(used);
