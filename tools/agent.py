@@ -72,6 +72,34 @@ def snapshot(ws: Path) -> str:
     return (res.stdout + res.stderr).strip()
 
 
+def confirm_shell(cmd: str) -> bool:
+    if "--auto-approve" in sys.argv:
+        return True
+    try:
+        ans = input(f"  [approve run_shell] {cmd} [y/N]: ").strip().lower()
+    except EOFError:
+        return False
+    return ans in ("y", "yes")
+
+
+def restore_snapshot(ws: Path) -> str:
+    if not SNAPSHOT_IMG.exists():
+        return "rollback skipped: no snapshot image"
+    # Try specsh --restore <img_path> <ws_path> if wired
+    res = subprocess.run(
+        [str(SPECSH_BIN), "--restore", str(SNAPSHOT_IMG), str(ws)],
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    if res.returncode == 0:
+        return f"rolled back {ws} from {SNAPSHOT_IMG}"
+    return (
+        f"snapshot saved at {SNAPSHOT_IMG} "
+        f"(auto-restore exit={res.returncode}: {(res.stderr or res.stdout).strip()[:200]})"
+    )
+
+
 def run_tool(ws: Path, name: str, args: dict) -> str:
     if name == "read_file":
         p = safe_path(ws, args["path"])
@@ -85,15 +113,21 @@ def run_tool(ws: Path, name: str, args: dict) -> str:
         return f"wrote {len(args['content'])} bytes to {args['path']}"
 
     if name == "run_shell":
+        cmd = args["cmd"]
+        if not confirm_shell(cmd):
+            return "DENIED by user before execution"
         snapshot(ws)  # fail-closed checkpoint before shell exec
         res = subprocess.run(
-            ["bash", "-lc", args["cmd"]],
+            ["bash", "-c", cmd],
             cwd=ws,
             capture_output=True,
             text=True,
             timeout=30,
         )
         out = (res.stdout + res.stderr).strip()
+        if res.returncode != 0:
+            rb = restore_snapshot(ws)
+            return f"exit={res.returncode}\n[rollback] {rb}\n{out[:4000]}"
         return f"exit={res.returncode}\n{out[:4000]}"
 
     return f"unknown tool: {name}"
@@ -123,17 +157,23 @@ def extract_tool_calls(msg: dict) -> list:
     if msg.get("tool_calls"):
         return msg["tool_calls"]
     content = (msg.get("content") or "").strip()
-    m = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", content, re.S)
-    raw = m.group(1) if m else (content if content.startswith("{") else "")
+    m = re.search(r"```(?:json)?\s*([\[{].*[\]}])\s*```", content, re.S)
+    raw = m.group(1) if m else (content if content.startswith(("{", "[")) else "")
     if not raw:
         return []
     try:
-        obj = json.loads(raw)
-        if "name" in obj and "arguments" in obj:
-            return [{"id": "fallback_1", "function": {"name": obj["name"], "arguments": json.dumps(obj["arguments"])}}]
+        data = json.loads(raw)
     except json.JSONDecodeError:
-        pass
-    return []
+        return []
+    items = data if isinstance(data, list) else [data]
+    out = []
+    for i, obj in enumerate(items, 1):
+        if isinstance(obj, dict) and "name" in obj and "arguments" in obj:
+            out.append({
+                "id": f"fallback_{i}",
+                "function": {"name": obj["name"], "arguments": json.dumps(obj["arguments"])},
+            })
+    return out
 
 def main() -> None:
     if len(sys.argv) < 3:
@@ -141,7 +181,7 @@ def main() -> None:
         sys.exit(1)
 
     ws = Path(sys.argv[1]).resolve()
-    prompt = " ".join(sys.argv[2:])
+    prompt = " ".join(a for a in sys.argv[2:] if a != "--auto-approve")
     messages = [
         {"role": "system", "content": f"You are a concise coding agent. Workspace: {ws}. Use tools carefully."},
         {"role": "user", "content": prompt},
@@ -151,6 +191,7 @@ def main() -> None:
         msg = call_llm(messages)
         messages.append(msg)
 
+        used_fallback = not bool(msg.get("tool_calls"))
         tool_calls = extract_tool_calls(msg)
         if not tool_calls:
             print(msg.get("content", ""))
@@ -165,14 +206,18 @@ def main() -> None:
                 result = run_tool(ws, name, args)
             except Exception as e:
                 result = f"ERROR: {e}"
-            messages.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": tc.get("id", f"call_{step}"),
-                    "name": name,
-                    "content": result,
-                }
-            )
+            print(f"    -> {result[:200].replace(chr(10), ' | ')}", file=sys.stderr)
+            if used_fallback:
+                messages.append({"role": "user", "content": f"Tool result for {name}({args}):\n{result}"})
+            else:
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc.get("id", f"call_{step}"),
+                        "name": name,
+                        "content": result,
+                    }
+                )
 
     print("stopped: reached MAX_STEPS", file=sys.stderr)
 
