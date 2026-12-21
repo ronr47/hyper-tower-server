@@ -175,19 +175,49 @@ def extract_tool_calls(msg: dict) -> list:
             })
     return out
 
-def main() -> None:
-    if len(sys.argv) < 3:
-        print("usage: agent.py <workspace_dir> <prompt>", file=sys.stderr)
-        sys.exit(1)
+HISTORY_FILE = ".agent_history.json"
 
-    ws = Path(sys.argv[1]).resolve()
-    prompt = " ".join(a for a in sys.argv[2:] if a != "--auto-approve")
-    messages = [
-        {"role": "system", "content": f"You are a concise coding agent. Workspace: {ws}. Use tools carefully."},
-        {"role": "user", "content": prompt},
+
+def load_history(ws: Path) -> list:
+    hf = ws / HISTORY_FILE
+    if hf.exists():
+        try:
+            data = json.loads(hf.read_text())
+            if isinstance(data, list) and data:
+                return data
+        except (json.JSONDecodeError, OSError):
+            pass
+    return [
+        {"role": "system", "content": f"You are a concise coding agent. Workspace: {ws}. Use tools carefully."}
     ]
 
-    seen_calls = {}
+
+def save_history(ws: Path, messages: list) -> None:
+    try:
+        (ws / HISTORY_FILE).write_text(json.dumps(messages, indent=2))
+    except OSError:
+        pass
+
+
+def cmd_diff(ws: Path) -> None:
+    res = subprocess.run(
+        ["git", "status", "-s"],
+        cwd=ws,
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode == 0:
+        diff = subprocess.run(["git", "diff"], cwd=ws, capture_output=True, text=True)
+        out = (res.stdout + "\n" + diff.stdout).strip()
+        print(out or "(clean git workspace)")
+    else:
+        files = sorted(str(f.relative_to(ws)) for f in ws.rglob("*") if f.is_file() and f.name != HISTORY_FILE)
+        print("Workspace files (non-git):")
+        for f in files:
+            print(f"  {f}")
+
+
+def run_turn(ws: Path, messages: list, seen_calls: dict) -> None:
     for step in range(1, MAX_STEPS + 1):
         msg = call_llm(messages)
         messages.append(msg)
@@ -227,10 +257,62 @@ def main() -> None:
                     }
                 )
         if fallback_results:
-            fallback_results.append("If the user's request is now satisfied, respond with a concise final answer and NO tool calls.")
+            fallback_results.append(
+                "If the user's request is now satisfied, respond with a concise final answer and NO tool calls."
+            )
             messages.append({"role": "user", "content": "\n\n".join(fallback_results)})
 
     print("stopped: reached MAX_STEPS", file=sys.stderr)
+
+def main() -> None:
+    args = [a for a in sys.argv[1:] if a != "--auto-approve"]
+    if len(args) < 1:
+        print("usage: agent.py <workspace_dir> [prompt]", file=sys.stderr)
+        sys.exit(1)
+
+    ws = Path(args[0]).resolve()
+    ws.mkdir(parents=True, exist_ok=True)
+    messages = load_history(ws)
+    seen_calls = {}
+
+    if len(args) >= 2:
+        prompt = " ".join(args[1:])
+        messages.append({"role": "user", "content": prompt})
+        run_turn(ws, messages, seen_calls)
+        save_history(ws, messages)
+        return
+
+    print(f"sovereign agent REPL | workspace: {ws}")
+    print("commands: /diff  /rollback  /clear  /exit")
+    while True:
+        try:
+            line = input("\nagent> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            break
+        if not line:
+            continue
+        if line in ("/exit", "/quit"):
+            break
+        if line == "/diff":
+            cmd_diff(ws)
+            continue
+        if line == "/rollback":
+            print(restore_snapshot(ws))
+            continue
+        if line == "/clear":
+            hf = ws / HISTORY_FILE
+            if hf.exists():
+                hf.unlink()
+            messages = load_history(ws)
+            seen_calls.clear()
+            print("history cleared.")
+            continue
+
+        seen_calls.clear()
+        messages.append({"role": "user", "content": line})
+        run_turn(ws, messages, seen_calls)
+        save_history(ws, messages)
 
 
 if __name__ == "__main__":
