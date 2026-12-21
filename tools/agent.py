@@ -147,6 +147,7 @@ def call_llm(messages: list) -> dict:
     payload = {
         "messages": trim_messages(messages),
         "tools": TOOLS,
+        "tool_choice": "auto",
         "temperature": 0.1,
         "stream": True,
     }
@@ -208,6 +209,47 @@ def extract_tool_calls(msg: dict) -> list:
     m = re.search(r"```(?:json)?\s*([\[{].*[\]}])\s*```", content, re.S)
     raw = m.group(1) if m else (content if content.startswith(("{", "[")) else "")
     if not raw:
+        # Fallback: extract fenced python/bash blocks when the 7B model outputs prose
+        derived = []
+        for idx, blk in enumerate(re.finditer(r"```(python|py|bash|sh)\s*\n(.*?)```", content, re.S)):
+            lang, body = blk.group(1), blk.group(2).strip()
+            if not body:
+                continue
+            lines = body.splitlines()
+            first = lines[0].strip()
+            if lang in ("python", "py"):
+                m_fn = re.match(r"^#\s*([A-Za-z0-9_./-]+\.py)\s*$", first)
+                if m_fn:
+                    derived.append({
+                        "id": f"md_write_{idx}",
+                        "type": "function",
+                        "function": {
+                            "name": "write_file",
+                            "arguments": json.dumps({"path": m_fn.group(1), "content": body + "\n"}),
+                        },
+                    })
+            elif lang in ("bash", "sh"):
+                m_fn = re.match(r"^#\s*([A-Za-z0-9_./-]+\.sh)\s*$", first)
+                if m_fn:
+                    derived.append({
+                        "id": f"md_write_{idx}",
+                        "type": "function",
+                        "function": {
+                            "name": "write_file",
+                            "arguments": json.dumps({"path": m_fn.group(1), "content": body + "\n"}),
+                        },
+                    })
+                else:
+                    derived.append({
+                        "id": f"md_sh_{idx}",
+                        "type": "function",
+                        "function": {
+                            "name": "run_shell",
+                            "arguments": json.dumps({"cmd": body}),
+                        },
+                    })
+        if derived:
+            return derived
         return []
     try:
         data = json.loads(raw)
@@ -236,7 +278,14 @@ def load_history(ws: Path) -> list:
         except (json.JSONDecodeError, OSError):
             pass
     return [
-        {"role": "system", "content": f"You are a concise coding agent. Workspace: {ws}. Use tools carefully."}
+        {"role": "system", "content": (
+            f"You are a local-first sovereign coding agent. Workspace: {ws}.\n"
+            "RULES:\n"
+            "1. ACT WITH TOOLS, NOT TUTORIALS: When asked to create, edit, or install something, use write_file and run_shell directly. Do not print generic how-to guides.\n"
+            "2. ALWAYS TEST AFTER WRITING: After calling write_file, immediately call run_shell to run/verify the code (e.g. python3 <file> or relevant test). Never claim code works without executing it.\n"
+            "3. LOCAL-ONLY, ZERO-SAAS: Prefer zero-dependency local Linux tools (Python stdlib, bash, cron, systemd --user timers). Never suggest cloud SaaS (SendGrid, AWS, Heroku, MongoDB Atlas, etc.), heavy frameworks, or fake placeholder repos (e.g. github.com/yourusername/...).\n"
+            "4. WORKSPACE-SCOPED: Inspect before editing. Stay concise and exact."
+        )}
     ]
 
 
