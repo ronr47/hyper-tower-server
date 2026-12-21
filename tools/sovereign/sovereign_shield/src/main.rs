@@ -230,6 +230,13 @@ fn walk_scrub(dir: &Path, sigs: &[(&str, Vec<u8>)], hits: &mut usize) {
             }
             walk_scrub(&path, sigs, hits);
         } else if meta.is_file() && meta.len() > 0 && meta.len() <= 16 * 1024 * 1024 {
+            if path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("iso"))
+            {
+                continue;
+            }
             if let Ok(bytes) = fs::read(&path) {
                 for (label, pat) in sigs {
                     if bytes.windows(pat.len()).any(|w| w == pat.as_slice()) {
