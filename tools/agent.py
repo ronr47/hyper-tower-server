@@ -187,6 +187,7 @@ def main() -> None:
         {"role": "user", "content": prompt},
     ]
 
+    seen_calls = {}
     for step in range(1, MAX_STEPS + 1):
         msg = call_llm(messages)
         messages.append(msg)
@@ -197,18 +198,25 @@ def main() -> None:
             print(msg.get("content", ""))
             return
 
+        fallback_results = []
         for tc in tool_calls:
             fn = tc["function"]
             name = fn["name"]
             args = json.loads(fn.get("arguments") or "{}")
+            key = (name, json.dumps(args, sort_keys=True))
+            if key in seen_calls and seen_calls[key].startswith("exit=0"):
+                print(f"[{step}] SKIP duplicate {name}({args}) — already succeeded", file=sys.stderr)
+                print(f"Completed. Last output:\n{seen_calls[key]}")
+                return
             print(f"[{step}] {name}({args})", file=sys.stderr)
             try:
                 result = run_tool(ws, name, args)
             except Exception as e:
                 result = f"ERROR: {e}"
+            seen_calls[key] = result
             print(f"    -> {result[:200].replace(chr(10), ' | ')}", file=sys.stderr)
             if used_fallback:
-                messages.append({"role": "user", "content": f"Tool result for {name}({args}):\n{result}"})
+                fallback_results.append(f"Tool result for {name}({args}):\n{result}")
             else:
                 messages.append(
                     {
@@ -218,6 +226,9 @@ def main() -> None:
                         "content": result,
                     }
                 )
+        if fallback_results:
+            fallback_results.append("If the user's request is now satisfied, respond with a concise final answer and NO tool calls.")
+            messages.append({"role": "user", "content": "\n\n".join(fallback_results)})
 
     print("stopped: reached MAX_STEPS", file=sys.stderr)
 
