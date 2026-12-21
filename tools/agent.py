@@ -68,13 +68,16 @@ def safe_path(ws: Path, rel: str) -> Path:
 
 
 def snapshot(ws: Path) -> str:
-    res = subprocess.run(
-        [str(SPECSH_BIN), "--snapshot", str(SNAPSHOT_IMG), str(ws)],
-        capture_output=True,
-        text=True,
-        timeout=15,
-    )
-    return (res.stdout + res.stderr).strip()
+    try:
+        res = subprocess.run(
+            [str(SPECSH_BIN), "--snapshot", str(SNAPSHOT_IMG), str(ws)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        return (res.stdout + res.stderr).strip()
+    except subprocess.TimeoutExpired:
+        return "snapshot skipped: timed out after 60s"
 
 
 def confirm_shell(cmd: str) -> bool:
