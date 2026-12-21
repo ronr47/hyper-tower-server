@@ -6,6 +6,7 @@ import re
 import subprocess
 import sys
 import urllib.request
+import urllib.error
 from pathlib import Path
 
 LLAMA_URL = "http://127.0.0.1:9931/v1/chat/completions"
@@ -159,7 +160,13 @@ def call_llm(messages: list) -> dict:
     content_parts = []
     tc_map = {}
     printing = False
-    with urllib.request.urlopen(req, timeout=120) as resp:
+    try:
+        resp_ctx = urllib.request.urlopen(req, timeout=120)
+    except (TimeoutError, urllib.error.URLError, OSError) as e:
+        print(f"\n[LLM request failed: {e}]", flush=True)
+        return {"role": "assistant", "content": ""}
+
+    with resp_ctx as resp:
         for raw in resp:
             line = raw.decode("utf-8", errors="replace").strip()
             if not line.startswith("data:"):
