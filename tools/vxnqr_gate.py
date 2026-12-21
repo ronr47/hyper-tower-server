@@ -436,6 +436,36 @@ def check_inference_admission(
     return GateResult("LLM_ADMIT_18080", models_url, "PASS", f"{expected_model} n_ctx={n_ctx} loopback", _ms(t0))
 
 
+def check_inference_admission_gate(args: argparse.Namespace) -> GateResult:
+    t0 = time.monotonic()
+    if not getattr(args, "check_inference_admission", False):
+        return GateResult("INFERENCE_ADMISSION", str(args.slots_url), "SKIP", "disabled", None)
+    tools_dir = Path(__file__).resolve().parent
+    import sys as _sys
+    if str(tools_dir) not in _sys.path:
+        _sys.path.insert(0, str(tools_dir))
+    try:
+        from inference_admission import AdmissionConfig, check_inference_admission
+    except ImportError as exc:
+        return GateResult("INFERENCE_ADMISSION", "tools/inference_admission.py", "FAIL", f"import:{exc}", _ms(t0))
+
+    expected_model = getattr(args, "admission_model", None) or getattr(args, "expected_model", "Qwen3-8B-Q4_K_M")
+    cfg = AdmissionConfig(
+        host=args.admission_host,
+        port=args.admission_port,
+        expected_model_id=expected_model,
+        min_ctx=args.admission_min_ctx,
+        profile_dir=args.admission_profile_dir,
+    )
+    report = check_inference_admission(cfg)
+    failed = [c for c in report.checks if c.status != "PASS"]
+    evidence = f"receipt={report.receipt[:12]} ctx={report.effective_ctx}"
+    if report.passed:
+        return GateResult("INFERENCE_ADMISSION", f"{args.admission_host}:{args.admission_port}", "PASS", evidence, _ms(t0))
+    codes = ",".join(c.code for c in failed) or "FAILED"
+    return GateResult("INFERENCE_ADMISSION", f"{args.admission_host}:{args.admission_port}", "FAIL", f"{codes} {evidence}", _ms(t0))
+
+
 def _run_once(repo: Path, args: argparse.Namespace) -> List[GateResult]:
     models_url = args.slots_url.rsplit("/", 1)[0] + "/v1/models" if args.slots_url.endswith("/slots") else "http://127.0.0.1:18080/v1/models"
     return [
@@ -445,6 +475,7 @@ def _run_once(repo: Path, args: argparse.Namespace) -> List[GateResult]:
         check_sda_holders(),
         check_slots_endpoint(args.slots_url),
         check_inference_admission(args.models_url, args.expected_model),
+        check_inference_admission_gate(args),
     ]
 
 
@@ -474,6 +505,12 @@ def main() -> int:
     parser.add_argument("--audit-keep-backups", type=int, default=None, help="Retain N rotated .bak logs")
     parser.add_argument("--audit-strict", action="store_true", help="Exit 1 on audit/prune failure")
     parser.add_argument("--json", action="store_true", dest="as_json")
+    parser.add_argument("--check-inference-admission", action="store_true", help="Run BYOM admission gate")
+    parser.add_argument("--admission-host", default="127.0.0.1")
+    parser.add_argument("--admission-port", type=int, default=18080)
+    parser.add_argument("--admission-model", default=None)
+    parser.add_argument("--admission-min-ctx", type=int, default=8192)
+    parser.add_argument("--admission-profile-dir", type=Path, default=Path("/tmp/brave-leo-isolated-profile"))
     parser.add_argument("--plain", action="store_true")
     args = parser.parse_args()
 
