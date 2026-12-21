@@ -195,7 +195,7 @@ def call_llm(messages: list) -> dict:
     content_parts = []
     tc_map = {}
     printing = False
-    with ui.Spinner("llama-9931"):
+    with ui.StatusSpinner("thinking…", os.environ.get("AGENT_MODEL_LABEL", "qwen2.5-coder-16k"), ui.git_branch(str(ws))):
         resp_ctx = urllib.request.urlopen(req, timeout=120)
     with resp_ctx as resp:
         for raw in resp:
@@ -343,7 +343,6 @@ def run_turn(ws: Path, messages: list, seen_calls: dict) -> None:
                 print(f"Completed. Last output:\n{seen_calls[key]}")
                 return
             summary = args.get("path") or args.get("cmd") or ""
-            ui.tool_header(step, name, str(summary))
             t0 = time.monotonic()
             try:
                 result = run_tool(ws, name, args)
@@ -354,7 +353,7 @@ def run_turn(ws: Path, messages: list, seen_calls: dict) -> None:
                 result = result[:MAX_TOOL_OUT] + f"\n... [truncated {len(result) - MAX_TOOL_OUT} chars]"
             seen_calls[key] = result
             ok = not (result.startswith("ERROR:") or result.startswith("DENIED") or (result.startswith("exit=") and not result.startswith("exit=0")))
-            ui.tool_result(ok, result[:200], elapsed_ms)
+            ui.render_tool_panel(name, str(summary), f"{result}\n({elapsed_ms}ms)", ok)
             if used_fallback:
                 fallback_results.append(f"Tool result for {name}({args}):\n{result}")
             else:
@@ -385,11 +384,11 @@ def main() -> None:
         run_turn(ws, messages, seen_calls)
         return
 
-    ui.banner(str(ws), API_BASE, bool(SPECSH_BIN))
+    ui.render_header(os.environ.get("AGENT_MODEL_LABEL", "qwen2.5-coder-16k"), str(ws))
     turn = 1
     while True:
         try:
-            line = input(ui.prompt_str(ws.name, turn)).strip()
+            line = ui.read_input(os.environ.get("AGENT_MODEL_LABEL", "qwen2.5-coder-16k"), f"{len(messages)-1}", str(MAX_HISTORY), "$0.000", ui.git_branch(str(ws)), 0.0)
         except (EOFError, KeyboardInterrupt):
             print()
             break
