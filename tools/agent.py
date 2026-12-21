@@ -195,7 +195,7 @@ def call_llm(messages: list) -> dict:
     content_parts = []
     tc_map = {}
     printing = False
-    with ui.StatusSpinner("thinking…", os.environ.get("AGENT_MODEL_LABEL", "qwen2.5-coder-16k"), ui.git_branch(str(ws))):
+    with ui.StatusSpinner("thinking…", os.environ.get("AGENT_MODEL_LABEL", "qwen2.5-coder-16k"), ui.git_branch(os.getcwd())):
         resp_ctx = urllib.request.urlopen(req, timeout=120)
     with resp_ctx as resp:
         for raw in resp:
