@@ -1,5 +1,3 @@
-pub mod sha256;
-
 //! ht-linumfs: 4 KiB-aligned immutable code/file images checked by FNV-1a 64.
 //!
 //! Formats (little-endian, magic = "HTLFS.01"):
@@ -13,6 +11,8 @@ pub mod sha256;
 //!     block 1..I-1        inode table (`inode_table_blocks` x 4 KiB)
 //!     block I..N-1        name pool (`name_pool_bytes` UTF-8 basenames, zero-padded)
 //!     block N..           file data, each unique file starting on a 4 KiB boundary
+
+pub mod sha256;
 
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
