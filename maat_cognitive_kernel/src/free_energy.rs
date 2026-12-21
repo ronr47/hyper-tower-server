@@ -32,6 +32,7 @@ impl ActiveInferenceState {
         self.valence = (self.valence + 0.12 * (0.40 - self.free_energy)).clamp(-1.0, 1.0);
     }
 
+    #[allow(dead_code)]
     pub fn expected_free_energy(&self, candidate_obs: f64) -> f64 {
         let predicted_obs = self.mu.tanh();
         let risk = (candidate_obs - predicted_obs).powi(2);

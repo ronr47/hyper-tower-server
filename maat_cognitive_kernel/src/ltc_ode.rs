@@ -2,6 +2,7 @@
 pub struct LtcNetwork {
     pub state: Vec<f64>,
     pub tau: f64,
+    #[allow(dead_code)]
     pub leak: f64,
     pub ternary_weights: Vec<i8>,
     pub hebb_slow: Vec<f64>,
