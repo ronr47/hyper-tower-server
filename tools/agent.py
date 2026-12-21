@@ -2,6 +2,7 @@
 """Minimal sovereign coding agent loop: llama-server (9931) + specsh --snapshot."""
 
 import json
+import re
 import subprocess
 import sys
 import urllib.request
@@ -10,6 +11,9 @@ from pathlib import Path
 LLAMA_URL = "http://127.0.0.1:9931/v1/chat/completions"
 SPECSH_BIN = Path.home() / "MONOLITHIC_APPLIANCE/apex_null/specsh/target/release/specsh"
 SNAPSHOT_IMG = Path("/tmp/agent_last_good.ll")
+API_BASE = "http://localhost:9931"
+MAX_TOOL_OUT = 4000
+MAX_HISTORY = 12
 MAX_STEPS = 12
 
 TOOLS = [
@@ -133,25 +137,69 @@ def run_tool(ws: Path, name: str, args: dict) -> str:
     return f"unknown tool: {name}"
 
 
+def trim_messages(messages: list) -> list:
+    if len(messages) <= MAX_HISTORY + 1:
+        return messages
+    return [messages[0]] + messages[-MAX_HISTORY:]
+
+
 def call_llm(messages: list) -> dict:
-    payload = json.dumps(
-        {
-            "messages": messages,
-            "tools": TOOLS,
-            "tool_choice": "auto",
-            "temperature": 0.1,
-        }
-    ).encode()
+    payload = {
+        "messages": trim_messages(messages),
+        "tools": TOOLS,
+        "temperature": 0.1,
+        "stream": True,
+    }
     req = urllib.request.Request(
-        LLAMA_URL,
-        data=payload,
+        f"{API_BASE}/v1/chat/completions",
+        data=json.dumps(payload).encode(),
         headers={"Content-Type": "application/json"},
     )
+    content_parts = []
+    tc_map = {}
+    printing = False
     with urllib.request.urlopen(req, timeout=120) as resp:
-        return json.loads(resp.read())["choices"][0]["message"]
+        for raw in resp:
+            line = raw.decode("utf-8", errors="replace").strip()
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if data == "[DONE]":
+                break
+            try:
+                chunk = json.loads(data)
+            except json.JSONDecodeError:
+                continue
+            delta = (chunk.get("choices") or [{}])[0].get("delta") or {}
+            txt = delta.get("content")
+            if txt:
+                content_parts.append(txt)
+                # Stream plain text live; suppress raw JSON tool-call arrays until parsed
+                if not printing and content_parts[0].lstrip().startswith(("[", "{", "`")):
+                    pass
+                else:
+                    printing = True
+                    print(txt, end="", flush=True)
+            for tc in delta.get("tool_calls") or []:
+                idx = tc.get("index", 0)
+                slot = tc_map.setdefault(
+                    idx,
+                    {"id": tc.get("id", f"call_{idx}"), "type": "function", "function": {"name": "", "arguments": ""}},
+                )
+                if tc.get("id"):
+                    slot["id"] = tc["id"]
+                fn = tc.get("function") or {}
+                if fn.get("name"):
+                    slot["function"]["name"] += fn["name"]
+                if fn.get("arguments"):
+                    slot["function"]["arguments"] += fn["arguments"]
+    if printing:
+        print()
+    msg = {"role": "assistant", "content": "".join(content_parts)}
+    if tc_map:
+        msg["tool_calls"] = [tc_map[k] for k in sorted(tc_map)]
+    return msg
 
-
-import re
 
 def extract_tool_calls(msg: dict) -> list:
     if msg.get("tool_calls"):
@@ -225,7 +273,6 @@ def run_turn(ws: Path, messages: list, seen_calls: dict) -> None:
         used_fallback = not bool(msg.get("tool_calls"))
         tool_calls = extract_tool_calls(msg)
         if not tool_calls:
-            print(msg.get("content", ""))
             return
 
         fallback_results = []
@@ -243,6 +290,8 @@ def run_turn(ws: Path, messages: list, seen_calls: dict) -> None:
                 result = run_tool(ws, name, args)
             except Exception as e:
                 result = f"ERROR: {e}"
+            if len(result) > MAX_TOOL_OUT:
+                result = result[:MAX_TOOL_OUT] + f"\n... [truncated {len(result) - MAX_TOOL_OUT} chars]"
             seen_calls[key] = result
             print(f"    -> {result[:200].replace(chr(10), ' | ')}", file=sys.stderr)
             if used_fallback:
