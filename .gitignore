@@ -62,3 +62,4 @@ arena_pulse_probe
 ingress_gateway
 sforge-loop
 sforge_gate_cli
+.agent_history.json
