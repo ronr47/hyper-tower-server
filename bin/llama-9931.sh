@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# bin/llama-9931.sh — Tuned Lunar Lake/Vulkan llama-server launcher (draft opt-in via SPEC=1)
 set -euo pipefail
 
 BIN="${HT_LLAMA_SERVER:-/home/ron/src/ai/llama.cpp/build-vulkan/bin/llama-server}"
@@ -50,7 +51,7 @@ start_srv() {
         echo "[llama-${PORT}] speculative decoding ON (draft: $DRAFT)"
         args+=(--model-draft "$DRAFT" --spec-draft-n-max 6 --n-gpu-layers-draft 99)
     else
-        echo "[llama-${PORT}] draft model not found at $DRAFT — starting without speculative decoding"
+        echo "[llama-${PORT}] speculative decoding OFF (set SPEC=1 to enable)"
     fi
 
     nohup "$BIN" "${args[@]}" > "$LOG" 2>&1 &
