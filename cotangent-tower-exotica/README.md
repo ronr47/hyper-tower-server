@@ -1,10 +1,11 @@
-# cotangent-tower-exotica
+# `cotangent-tower-exotica`
 
-Adversarial weakening of derived deformation theory over cyclic, non-Noetherian, non-reduced $\mathbb{F}_p$-algebras.
+An experimental repository built by weakening the connectivity and Noetherian finiteness commitments of classical cotangent-complex deformation theory (Illusie 1971; Lurie 2017) over non-Noetherian characteristic-$2$ algebras with non-well-founded ($\omega$-branching) derivation chains.
 
-## Commands
+## Structure
 
-```bash
-PYTHONPATH=cotangent-tower-exotica/src python3 cotangent-tower-exotica/instrument/cli.py --input-json '{"prime":3,"generators":2,"relations":[[0,1],[1,0]],"nilpotency":2}'
-python3 cotangent-tower-exotica/certs/T-01/verify.py
-pytest -q cotangent-tower-exotica/tests
+- `docs/01-axioms.md` through `docs/08-open.md`: Axioms, non-vacuity witness, lemmas, theorems, construction, situating, obstructions, and open problems.
+- `src/cotangent_exotica/`: Exact $\mathbb{F}_2$ symbolic engine, rewriter, canonicalizer, pushforward/transport evaluator, and dual invariants.
+- `instrument/`: Command-line syzygy-defect and lifting obstruction analyzer (`syzygy_instrument.py`).
+- `certs/T-01/` and `certs/T-02/`: Self-verifying witness/verifier pairs (`verify.py` exits `0` on valid certificates).
+- `tests/`: Unit, property, exhaustive, differential, and adversarial test suites.

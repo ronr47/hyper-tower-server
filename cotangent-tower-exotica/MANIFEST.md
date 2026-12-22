@@ -1,42 +1,39 @@
-# MANIFEST
+# MANIFEST — cotangent-tower-exotica
 
-| Path | Purpose | Id |
-| --- | --- | --- |
-| `MANIFEST.md` | File inventory and verification index | `[infra]` |
-| `README.md` | Project overview and command entrypoints | `[infra]` |
-| `docs/01-axioms.md` | Weakened cotangent-exotica axiom system | `[infra]` |
-| `docs/02-definitions.md` | Non-well-founded carriers and non-vacuity model | `[infra]` |
-| `docs/03-lemmas.md` | Rewriting confluence and obstruction lemmas | `L-01` |
-| `docs/04-theorems.md` | Main obstruction witness theorem | `T-01` |
-| `docs/05-construction.md` | Explicit cyclic algebra and invariant evaluation | `T-01` |
-| `docs/06-situating.md` | Incomparability proof against classical cotangent theory | `T-01` |
-| `docs/07-obstructions.md` | Non-lifting obstructions in characteristic $p$ | `T-01` |
-| `docs/08-open.md` | Open problems and next ladder rung | `[infra]` |
-| `proofs/lean/Exotica.lean` | Lean 4 fragment for cycle obstruction invariants | `T-01` |
-| `src/cotangent_exotica/__init__.py` | Package exports | `[infra]` |
-| `src/cotangent_exotica/errors.py` | Domain error taxonomy | `[infra]` |
-| `src/cotangent_exotica/terms.py` | Cyclic non-Noetherian $\mathbb{F}_p$ algebra terms | `T-01` |
-| `src/cotangent_exotica/rewrite.py` | Confluence-checked rewriting engine | `T-01` |
-| `src/cotangent_exotica/canonical.py` | Canonical normalizer for cyclic presentations | `T-01` |
-| `src/cotangent_exotica/evaluator.py` | Exact symbolic differential and obstruction evaluator | `T-01` |
-| `src/cotangent_exotica/invariants.py` | Dual invariant implementations and differential check | `T-01` |
-| `instrument/obstruction_oracle.py` | Foreign-input obstruction and cycle witness CLI oracle | `T-01` |
-| `instrument/cli.py` | CLI wrapper for the obstruction oracle | `T-01` |
-| `instrument/README.md` | Instrument contract and worked run notes | `T-01` |
-| `tests/test_axiom.py` | Property and axiom conformance tests | `T-01` |
-| `tests/property/test_props.py` | Hypothesis-style invariant tests | `T-01` |
-| `tests/exhaustive/test_small_n.py` | Exhaustive enumeration up to $N=5$ | `T-01` |
-| `tests/differential/test_diff.py` | Dual invariant differential tests | `T-01` |
-| `tests/adversarial/test_adv.py` | Counterexample and boundary tests | `T-01` |
-| `certs/T-01/witness.json` | Witness payload for `T-01` | `T-01` |
-| `certs/T-01/verify.py` | Deterministic verifier for `T-01` | `T-01` |
-| `bench/run_bench.py` | Timing and complexity harness | `[infra]` |
-| `artifacts/20261221_oracle.log` | Worked run log on foreign input | `T-01` |
-| `tests/test_T01_cert.py` | Pytest wrapper asserting `certs/T-01/verify.py` exits 0 | `T-01` |
-| `docs/09-bimodules.md` | Double-category bimodule formulation and `T-02` statement | `T-02` |
-| `src/cotangent_exotica/bimodule.py` | Bimodule obstruction evaluator for characteristic-2 cycles | `T-02` |
-| `certs/T-02/witness.json` | Witness payload for `T-02` | `T-02` |
-| `certs/T-02/verify.py` | Deterministic verifier for `T-02` | `T-02` |
-| `tests/test_T02_char2_syzygy.py` | Pytest suite for `T-02` and certificate verification | `T-02` |
-| `artifacts/20261221_lean_check.log` | Lean 4 toolchain availability log | T-02 |
-| `tests/test_lean_check_artifact.py` | Pytest guard for Lean 4 toolchain status artifact | `T-02` |
+| Path | Role | ID |
+| :--- | :--- | :--- |
+| `MANIFEST.md` | Canonical file inventory and proof-obligation index | `[infra]` |
+| `README.md` | Repository overview, architecture, and verification guide | `[infra]` |
+| `docs/01-axioms.md` | Weakened cotangent-tower axioms over non-Noetherian $\mathbb{F}_2$ carriers | `A-01` |
+| `docs/02-definitions.md` | Non-vacuity witness, non-well-founded derivation chains, and syzygy algebra | `D-01` |
+| `docs/03-lemmas.md` | Confluence, characteristic-$2$ squaring, and truncation-blindness lemmas | `L-01` |
+| `docs/04-theorems.md` | Main syzygy-defect obstruction and non-trivial lift theorems | `T-01`, `T-02` |
+| `docs/05-construction.md` | Canonical rewriter, evaluator, and exact invariant construction | `C-01` |
+| `docs/06-situating.md` | Comparison against Illusie/Lurie cotangent deformation theory | `S-01` |
+| `docs/07-obstructions.md` | `OBSTRUCT` impossibility bounds for finite truncation and decidability | `O-01` |
+| `docs/08-open.md` | Open problems and next ladder rungs | `U-01` |
+| `proofs/lean/SyzygyDefect.lean` | Lean 4 machine-checked fragment for characteristic-$2$ syzygy parity | `T-02` |
+| `src/cotangent_exotica/__init__.py` | Package exports for the non-Noetherian syzygy calculus | `[infra]` |
+| `src/cotangent_exotica/errors.py` | Domain error taxonomy for non-well-founded and non-Noetherian terms | `C-01` |
+| `src/cotangent_exotica/terms.py` | Exact algebraic/tower AST over $\mathbb{F}_2$ and non-well-founded indices | `D-01` |
+| `src/cotangent_exotica/rewrite.py` | Confluence-checked rewrite engine for syzygy and tower expressions | `L-01`, `T-01` |
+| `src/cotangent_exotica/canonical.py` | Canonicalizer and normal-form equivalence checker | `C-01` |
+| `src/cotangent_exotica/evaluator.py` | Exact symbolic evaluator, pushforward/transport, and interval bounds | `T-02`, `C-01` |
+| `src/cotangent_exotica/invariants.py` | Dual syzygy-defect invariants and non-downgrading critic | `T-01`, `T-02` |
+| `instrument/syzygy_instrument.py` | Syzygy-defect obstruction & lifting analyzer on arbitrary inputs | `T-01`, `T-02` |
+| `instrument/cli.py` | CLI entrypoint for `syzygy_instrument.py` | `[infra]` |
+| `instrument/README.md` | Instrument specification, signature, contracts, and complexity | `[infra]` |
+| `tests/test_axiom.py` | Axiom validity and non-vacuity checks | `A-01` |
+| `tests/test_T01_cert.py` | Certificate and confluence verification for `T-01` | `T-01` |
+| `tests/test_T02_char2_syzygy.py` | Characteristic-$2$ syzygy-defect obstruction tests | `T-02` |
+| `tests/test_lean_check_artifact.py` | Verification of Lean 4 artifact integrity and theorem statements | `T-02` |
+| `tests/property/test_props.py` | Property-based tests over axioms, confluence, and invariants | `A-01`, `T-01`, `T-02` |
+| `tests/exhaustive/test_small_n.py` | Exhaustive small-parameter search and counterexample hunter | `O-01` |
+| `tests/differential/test_diff.py` | Dual-implementation differential tests for invariants and evaluator | `C-01`, `T-02` |
+| `tests/adversarial/test_adv.py` | Adversarial stress tests on malformed/non-well-founded/foreign inputs | `O-01` |
+| `certs/T-01/witness.json` | Witness artifact for theorem `T-01` | `T-01` |
+| `certs/T-01/verify.py` | Standalone verifier for `certs/T-01/witness.json` | `T-01` |
+| `certs/T-02/witness.json` | Witness artifact for theorem `T-02` | `T-02` |
+| `certs/T-02/verify.py` | Standalone verifier for `certs/T-02/witness.json` | `T-02` |
+| `bench/bench_tower.py` | Timing and complexity harness across tower depths | `O-01` |
+| `artifacts/20261222_syzygy_instrument.log` | Worked run log on non-trivial and foreign inputs | `[infra]` |
