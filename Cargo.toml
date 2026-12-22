@@ -7,6 +7,12 @@ members = [
     "sandboxes/native_metrics",
     "sandboxes/volatile_os_engine",
     "sandboxes/polyglot_hdr",
+
+[dependencies]
+tonic = "0.7"
+prost = "0.10"
+prost-build = "0.10"
+tokio = { version = "1", features = ["full"] }
 ]
 
 [profile.release]

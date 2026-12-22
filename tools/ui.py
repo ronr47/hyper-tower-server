@@ -271,3 +271,13 @@ class StatusSpinner:
             self._thread.join(timeout=0.5)
             sys.stderr.write("\r\033[K")
             sys.stderr.flush()
+
+
+def approve_prompt(cmd: str) -> bool:
+    if not sys.stdin.isatty():
+        return False
+    try:
+        ans = input(f"[approve shell] {cmd} [y/N]: ").strip().lower()
+    except EOFError:
+        return False
+    return ans in ("y", "yes")

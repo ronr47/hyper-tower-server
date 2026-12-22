@@ -133,6 +133,7 @@ def rollback_snapshot(ws: Path) -> str:
 
 def run_tool(ws: Path, name: str, args: dict) -> str:
     if name == "write_file":
+        take_snapshot(ws)
         p = resolve_safe(ws, args["path"])
         p.parent.mkdir(parents=True, exist_ok=True)
         content = args["content"]
@@ -338,10 +339,16 @@ def run_turn(ws: Path, messages: list, seen_calls: dict) -> None:
             name = fn["name"]
             args = json.loads(fn.get("arguments") or "{}")
             key = (name, json.dumps(args, sort_keys=True))
-            if key in seen_calls and seen_calls[key].startswith("exit=0"):
-                print(f"[{step}] SKIP duplicate {name}({args}) — already succeeded", file=sys.stderr)
-                print(f"Completed. Last output:\n{seen_calls[key]}")
-                return
+            prev = seen_calls.get(key)
+            if isinstance(prev, tuple):
+                prev_out, prev_count = prev
+                if prev_out.startswith("exit=0"):
+                    print(f"[{step}] SKIP duplicate {name}({args}) — already succeeded", file=sys.stderr)
+                    print(f"Completed. Last output:\n{prev_out}")
+                    return
+                if prev_count >= 2:
+                    print(f"[{step}] STOP repeated {name}({args}) after {prev_count} attempts", file=sys.stderr)
+                    return
             summary = args.get("path") or args.get("cmd") or ""
             t0 = time.monotonic()
             try:
@@ -351,7 +358,8 @@ def run_turn(ws: Path, messages: list, seen_calls: dict) -> None:
             elapsed_ms = int((time.monotonic() - t0) * 1000)
             if len(result) > MAX_TOOL_OUT:
                 result = result[:MAX_TOOL_OUT] + f"\n... [truncated {len(result) - MAX_TOOL_OUT} chars]"
-            seen_calls[key] = result
+            prev_count = seen_calls[key][1] if isinstance(seen_calls.get(key), tuple) else 0
+            seen_calls[key] = (result, prev_count + 1)
             ok = not (result.startswith("ERROR:") or result.startswith("DENIED") or (result.startswith("exit=") and not result.startswith("exit=0")))
             ui.render_tool_panel(name, str(summary), f"{result}\n({elapsed_ms}ms)", ok)
             if used_fallback:
