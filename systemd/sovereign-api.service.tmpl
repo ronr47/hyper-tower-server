@@ -5,7 +5,6 @@ After=network.target llama-server.service npu-server.service
 [Service]
 Type=simple
 WorkingDirectory=${SOVEREIGN_ROOT}
-EnvironmentFile=${SOVEREIGN_ROOT}/config/sovereign.env
 ExecStart=/home/ron/.venv-argon/bin/python ${SOVEREIGN_ROOT}/router/sovereign_api.py
 Environment=LOCAL_LLM_BASE_URL=${SOVEREIGN_VULKAN_URL}
 Environment=NPU_LLM_BASE_URL=${SOVEREIGN_NPU_URL}

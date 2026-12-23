@@ -522,19 +522,49 @@ async def chat_completions(request: _FastAPIRequest):
 
 
 
+_SOVEREIGN_MEM = None
+
+
 def _append_route_jsonl(entry: dict) -> None:
-    """Append one compact JSONL audit record for offline bandit replay."""
+    """Append one compact JSONL audit record and mirror it to SovereignMemory (SQLite WAL)."""
+    global _SOVEREIGN_MEM
     import json as _json
     import os as _os
     import sys as _sys
     from pathlib import Path as _Path
-    log_path = _Path(_os.environ.get("SOVEREIGN_LOG_PATH", "/home/ron/.local/share/sovereign/route_audit.jsonl"))
+
+    _root = _Path(__file__).resolve().parent.parent
+    log_path = _Path(_os.environ.get("SOVEREIGN_LOG_PATH", str(_root / "data" / "route_audit.jsonl")))
     try:
         log_path.parent.mkdir(parents=True, exist_ok=True)
         with log_path.open("a", encoding="utf-8") as _f:
             _f.write(_json.dumps(entry, separators=(",", ":")) + "\n")
     except Exception as _exc:
         print(f"[SOVEREIGN-LOG] write failed: {_exc!r}", file=_sys.stderr)
+
+    try:
+        if _SOVEREIGN_MEM is None:
+            _root_s = str(_root)
+            if _root_s not in _sys.path:
+                _sys.path.insert(0, _root_s)
+            from sovereign_memory import SovereignMemory as _SM
+            _db = _Path(_os.environ.get("SOVEREIGN_MEMORY_DB", str(_root / "data" / "sovereign_memory.db")))
+            _SOVEREIGN_MEM = _SM(_db)
+        _up = str(entry.get("upstream", ""))
+        _arm = "npu" if "9932" in _up else "vulkan"
+        _SOVEREIGN_MEM.record_route(
+            ts=entry.get("ts"),
+            prompt_chars=int(entry.get("prompt_chars", 0)),
+            stream=bool(entry.get("stream", False)),
+            arm=_arm,
+            model=str(entry.get("model", "unknown")),
+            upstream=_up,
+            reason=str(entry.get("reason", "unknown")),
+            status=int(entry.get("status", 0)),
+            latency_ms=float(entry.get("latency_ms", 0.0)),
+        )
+    except Exception as _exc:
+        print(f"[SOVEREIGN-MEM] write failed: {_exc!r}", file=_sys.stderr)
 
 
 if __name__ == "__main__":
