@@ -451,52 +451,73 @@ class App:
         suppress = False
         try:
             with urllib.request.urlopen(req, timeout=120) as resp:
-                for raw in resp:
-                    line = raw.decode("utf-8", errors="replace").strip()
-                    if line.startswith("{"):
-                        try:
-                            obj = json.loads(line)
-                            msg = obj.get("choices", [{}])[0].get("message", {})
-                            if msg.get("content"):
-                                self.append_stream(msg["content"])
-                        except json.JSONDecodeError:
-                            pass
-                        continue
-                    if not line.startswith("data:"):
-                        continue
-                    data = line[5:].strip()
-                    if data == "[DONE]":
-                        break
-                    try:
-                        chunk = json.loads(data)
-                    except json.JSONDecodeError:
-                        continue
-                    if chunk.get("usage"):
-                        u = chunk["usage"]
+                raw_bytes = resp.read()
+                text = raw_bytes.decode("utf-8", errors="replace")
+                stripped = text.lstrip()
+                if stripped.startswith("{"):
+                    obj = json.loads(stripped)
+                    if obj.get("usage"):
+                        u = obj["usage"]
                         self.last_in = u.get("prompt_tokens", self.last_in)
                         self.last_out = u.get("completion_tokens", self.last_out)
-                    delta = (chunk.get("choices") or [{}])[0].get("delta") or {}
-                    txt = delta.get("content")
+                    msg_obj = ((obj.get("choices") or [{}])[0]).get("message") or {}
+                    txt = msg_obj.get("content") or ""
                     if txt:
                         content_parts.append(txt)
-                        gen_n += 1
-                        if len(content_parts) == 1 and txt.lstrip().startswith(("[", "{", "`")):
-                            suppress = True
-                        if not suppress:
+                        gen_n = max(1, len(txt.split()))
+                        if not txt.lstrip().startswith(("[", "{", "`")):
                             self.append_stream(txt)
-                    for tc in delta.get("tool_calls") or []:
-                        idx = tc.get("index", 0)
-                        slot = tc_map.setdefault(
-                            idx,
-                            {"id": tc.get("id", f"call_{idx}"), "type": "function", "function": {"name": "", "arguments": ""}},
-                        )
-                        if tc.get("id"):
-                            slot["id"] = tc["id"]
+                    for idx, tc in enumerate(msg_obj.get("tool_calls") or []):
                         fn = tc.get("function") or {}
-                        if fn.get("name"):
-                            slot["function"]["name"] += fn["name"]
-                        if fn.get("arguments"):
-                            slot["function"]["arguments"] += fn["arguments"]
+                        args_val = fn.get("arguments", "")
+                        if not isinstance(args_val, str):
+                            args_val = json.dumps(args_val)
+                        tc_map[tc.get("index", idx)] = {
+                            "id": tc.get("id", f"call_{idx}"),
+                            "type": tc.get("type", "function"),
+                            "function": {
+                                "name": fn.get("name", ""),
+                                "arguments": args_val,
+                            },
+                        }
+                else:
+                    for raw_line in text.splitlines():
+                        line = raw_line.strip()
+                        if not line.startswith("data:"):
+                            continue
+                        data = line[5:].strip()
+                        if data == "[DONE]":
+                            break
+                        try:
+                            chunk = json.loads(data)
+                        except json.JSONDecodeError:
+                            continue
+                        if chunk.get("usage"):
+                            u = chunk["usage"]
+                            self.last_in = u.get("prompt_tokens", self.last_in)
+                            self.last_out = u.get("completion_tokens", self.last_out)
+                        delta = ((chunk.get("choices") or [{}])[0]).get("delta") or {}
+                        txt = delta.get("content")
+                        if txt:
+                            content_parts.append(txt)
+                            gen_n += 1
+                            if len(content_parts) == 1 and txt.lstrip().startswith(("[", "{", "`")):
+                                suppress = True
+                            if not suppress:
+                                self.append_stream(txt)
+                        for tc in delta.get("tool_calls") or []:
+                            idx = tc.get("index", 0)
+                            slot = tc_map.setdefault(
+                                idx,
+                                {"id": tc.get("id", f"call_{idx}"), "type": "function", "function": {"name": "", "arguments": ""}},
+                            )
+                            if tc.get("id"):
+                                slot["id"] = tc["id"]
+                            fn = tc.get("function") or {}
+                            if fn.get("name"):
+                                slot["function"]["name"] += fn["name"]
+                            if fn.get("arguments"):
+                                slot["function"]["arguments"] += fn["arguments"]
         except Exception as e:
             self.add("tool_err", f"LLM error: {e}")
             return {"role": "assistant", "content": ""}
