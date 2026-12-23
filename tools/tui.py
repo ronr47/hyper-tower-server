@@ -453,6 +453,15 @@ class App:
             with urllib.request.urlopen(req, timeout=120) as resp:
                 for raw in resp:
                     line = raw.decode("utf-8", errors="replace").strip()
+                    if line.startswith("{"):
+                        try:
+                            obj = json.loads(line)
+                            msg = obj.get("choices", [{}])[0].get("message", {})
+                            if msg.get("content"):
+                                self.append_stream(msg["content"])
+                        except json.JSONDecodeError:
+                            pass
+                        continue
                     if not line.startswith("data:"):
                         continue
                     data = line[5:].strip()
