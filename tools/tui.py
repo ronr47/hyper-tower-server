@@ -29,8 +29,8 @@ import time
 import urllib.request
 from pathlib import Path
 
-API_BASE = os.environ.get("AGENT_API_BASE", "http://127.0.0.1:9931")
-MODEL_LABEL = os.environ.get("AGENT_MODEL_LABEL", "qwen2.5-coder-16k")
+API_BASE = os.environ.get("AGENT_API_BASE", "http://127.0.0.1:8420")
+MODEL_LABEL = os.environ.get("AGENT_MODEL_LABEL", "auto")
 MAX_STEPS = 8
 MAX_HISTORY = 12
 MAX_TOOL_OUT = 4000
@@ -279,7 +279,7 @@ class App:
         hdr = f" sovereign · {self.ws.name} · {MODEL_LABEL} · {'● specsh' if SPECSH_BIN else '○ specsh'}"
         self.scr.addstr(0, len(badge), hdr[: max(0, w - len(badge) - len(now) - 2)], curses.color_pair(6))
         self.scr.addstr(0, max(0, w - len(now) - 1), now, curses.color_pair(5))
-        self.scr.hline(1, 0, curses.ACS_HLINE, w, curses.color_pair(6))
+        self.scr.addstr(1, 0, "─" * w, curses.color_pair(6))
 
         composer_h = 4
         body_y = 2
@@ -332,7 +332,8 @@ class App:
                 pass
 
         if sb_w:
-            self.scr.vline(body_y, main_w, curses.ACS_VLINE, body_h, curses.color_pair(6))
+            for row in range(body_y, body_y + body_h):
+                self.scr.addstr(row, main_w, "│", curses.color_pair(6))
             sx = main_w + 2
             sw = sb_w - 3
             sy = body_y
@@ -419,7 +420,7 @@ class App:
                 return "DENIED by user"
             self.status = "RUN"
             take_snapshot(self.ws)
-            r = subprocess.run(["bash", "-lc", cmd], cwd=str(self.ws), capture_output=True, text=True, timeout=120)
+            r = subprocess.run(["bash", "-c", cmd], cwd=str(self.ws), capture_output=True, text=True, timeout=120)
             out = ((r.stdout or "") + (r.stderr or "")).strip()
             if r.returncode != 0:
                 if self.prompt_approve(f"ROLLBACK workspace to snapshot after exit={r.returncode}?"):
@@ -505,6 +506,7 @@ class App:
         self.add("user", prompt)
         self.messages.append({"role": "user", "content": prompt})
 
+        last_call: tuple[str, str] | None = None
         for step in range(1, MAX_STEPS + 1):
             msg = self.call_llm()
             self.messages.append(msg)
@@ -517,10 +519,18 @@ class App:
                 break
 
             fallback_results = []
+            repeated_loop = False
             for tc in tool_calls:
                 fn = tc["function"]
                 name = fn["name"]
                 args = json.loads(fn.get("arguments") or "{}")
+                sig = (name, json.dumps(args, sort_keys=True))
+                if sig == last_call:
+                    self.add("tool_err", f"Skipped duplicate tool call: {name}")
+                    repeated_loop = True
+                    break
+                last_call = sig
+
                 summary = args.get("path") or args.get("cmd") or ""
                 self.status = "TOOL"
                 self.add("tool_hdr", f"{name}({summary})")
@@ -545,6 +555,9 @@ class App:
                     })
             if fallback_results:
                 self.messages.append({"role": "user", "content": "\n\n".join(fallback_results)})
+            if repeated_loop:
+                self.add("sys", "Stopped repeated tool call loop")
+                break
 
         self.status = "IDLE" 
 
