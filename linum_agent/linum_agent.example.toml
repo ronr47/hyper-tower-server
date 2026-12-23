@@ -1,0 +1,19 @@
+# LINUM SOVEREIGN AGENT configuration. Copy to ~/.config/linum_agent.toml and adjust.
+repo = "/home/ron/src/linum/hyper-tower-server"
+provider = "hyper-tower"            # hyper-tower | llama-cpp | openai-local | ollama | explicit-local
+endpoint = "http://127.0.0.1:18080" # loopback only; non-loopback is denied by admission
+model = "qwen3-8b"                  # must equal the id the server reports; no substitution
+# specsh_bin = "/path/to/specsh"    # must support --exec (specsh branch feat/specsh-exec-cli)
+
+# Operator-owned commands, run only inside `specsh --exec` (models cannot choose them).
+build_cmd = "cargo build --offline --manifest-path maat_cognitive_kernel/Cargo.toml"
+test_cmd = "cargo test --offline --manifest-path maat_cognitive_kernel/Cargo.toml"
+bench_cmd = ""
+
+max_repair_rounds = 2
+
+# Optional per-role models (each is admitted separately):
+# [roles.A04_AUDITOR]
+# provider = "hyper-tower"
+# endpoint = "http://127.0.0.1:8420"
+# model = "qwen3-8b"
