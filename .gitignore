@@ -63,3 +63,4 @@ ingress_gateway
 sforge-loop
 sforge_gate_cli
 .agent_history.json
+aletheia-ring/target/

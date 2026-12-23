@@ -8,12 +8,13 @@ members = [
     "sandboxes/volatile_os_engine",
     "sandboxes/polyglot_hdr",
 
-[dependencies]
+]
+
+[workspace.dependencies]
 tonic = "0.7"
 prost = "0.10"
 prost-build = "0.10"
 tokio = { version = "1", features = ["full"] }
-]
 
 [profile.release]
 opt-level = 3
