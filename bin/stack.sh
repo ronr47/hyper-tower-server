@@ -28,7 +28,7 @@ case "${cmd}" in
     check_http "vulkan"  "http://127.0.0.1:18080/health"
     echo "  [RING] $(ls -lh "${ALETHEIA_RING_PATH}" 2>/dev/null || echo "missing")"
     echo "  [DB]   $(ls -lh "${SOVEREIGN_MEMORY_DB}" 2>/dev/null || echo "not initialized yet")"
-    echo "  [LOG]  $(wc -l < "${SOVEREIGN_LOG_PATH}" 2>/dev/null || echo "0") JSONL rows"
+    echo "  [LOG]  $([ -f "${SOVEREIGN_LOG_PATH}" ] && wc -l < "${SOVEREIGN_LOG_PATH}" || echo "0") JSONL rows"
     ;;
 
   test)
