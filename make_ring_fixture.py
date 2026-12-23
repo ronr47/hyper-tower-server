@@ -1,49 +1,38 @@
 #!/usr/bin/env python3
-"""
-Populate /dev/shm/aletheia_ring (65536 bytes: 1024 x 64B SlotFrame) for local testing.
-"""
-
+"""Write test telemetry frames through the real Rust AletheiaWriter ABI."""
+import argparse
 import os
 import random
-from aletheia_bandit import RING_SLOTS, SLOT_SIZE, SLOT_STRUCT
+from aletheia_ctx import BackendId
+from aletheia_ring_writer import AletheiaWriter, SHM_BYTES, SHM_PATH
 
-SHM_PATH = "/dev/shm/aletheia_ring"
+DEFAULT_TEST_PATH = "/tmp/aletheia_ring_test"
 
-
-def write_fixture(path: str = SHM_PATH, seed: int = 0x42) -> int:
-    rng = random.Random(seed)
-    buf = bytearray(SLOT_SIZE * RING_SLOTS)
-
-    for idx in range(RING_SLOTS):
-        seq = idx + 1
-        backend_id = idx % 2  # 0 = npu (:9932), 1 = vulkan (:18080)
-        flags = 0x1 if (idx % 32 == 0) else 0x0
-        if backend_id == 0:
-            latency_us = rng.randint(35_000, 140_000)
-        else:
-            latency_us = rng.randint(180_000, 950_000)
-        prompt_tokens = rng.randint(32, 2048)
-        queue_depth = 1 if (idx % 64 == 0) else 0
-        reserved = b"\x00" * 32
-
-        SLOT_STRUCT.pack_into(
-            buf,
-            idx * SLOT_SIZE,
-            seq,
-            backend_id,
-            flags,
-            latency_us,
-            prompt_tokens,
-            queue_depth,
-            reserved,
-        )
-
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+def write_fixture(path: str = DEFAULT_TEST_PATH, count: int = 128, seed: int = 0x42, force_live: bool = False) -> int:
+    if os.path.abspath(path) == os.path.abspath(SHM_PATH) and not force_live:
+        raise RuntimeError(f"Refusing to overwrite live {SHM_PATH}; pass --force-live to override.")
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with open(path, "wb") as f:
-        f.write(buf)
-    return len(buf)
-
+        f.truncate(SHM_BYTES)
+        f.seek(0)
+        f.write(b"\x00" * 128)
+    rng = random.Random(seed)
+    w = AletheiaWriter(shm_path=path)
+    try:
+        for i in range(count):
+            is_npu = (i % 2) == 0
+            bid = int(BackendId.OPENVINO_QWEN25_1_5B if is_npu else BackendId.VULKAN_QWEN3_8B)
+            lat_us = rng.randint(35_000, 140_000) if is_npu else rng.randint(180_000, 950_000)
+            w.record(lat_us, bid, 0)
+    finally:
+        w.close()
+    return count
 
 if __name__ == "__main__":
-    written = write_fixture()
-    print(f"Wrote {written} bytes to {SHM_PATH}")
+    p = argparse.ArgumentParser()
+    p.add_argument("--path", default=DEFAULT_TEST_PATH)
+    p.add_argument("--count", type=int, default=128)
+    p.add_argument("--force-live", action="store_true")
+    args = p.parse_args()
+    n = write_fixture(path=args.path, count=args.count, force_live=args.force_live)
+    print(f"Wrote {n} real Rust SlotFrames to {args.path}")

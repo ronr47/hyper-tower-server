@@ -190,6 +190,7 @@ class AletheiaBandit:
     TOOL_WINDOW = 32
     TOOL_MIN_SAMPLES = 8
     TOOL_MIN_VALID_RATE = 0.90
+    TOOL_PROBE_EVERY = 16  # 1-in-16 controlled probe so gate can open empirically
 
     def __init__(
         self,
@@ -207,6 +208,7 @@ class AletheiaBandit:
             "vulkan": LinUCBArm("vulkan", lam=lam, alpha_ucb=alpha_ucb),
         }
         self._npu_tool_outcomes: Deque[int] = deque(maxlen=self.TOOL_WINDOW)
+        self._tool_requests_seen: int = 0
 
     def npu_tool_eligible(self) -> bool:
         n = len(self._npu_tool_outcomes)
@@ -237,8 +239,14 @@ class AletheiaBandit:
         )
 
         allowed_arms = ["npu", "vulkan"]
-        if needs_tools and not self.npu_tool_eligible():
-            allowed_arms = ["vulkan"]
+        if needs_tools:
+            self._tool_requests_seen += 1
+            if not self.npu_tool_eligible():
+                # Controlled probe breaks the cold-start deadlock without blind risk
+                if (self._tool_requests_seen % self.TOOL_PROBE_EVERY) == 0:
+                    allowed_arms = ["npu"]
+                else:
+                    allowed_arms = ["vulkan"]
 
         best_arm = allowed_arms[0]
         best_score = -math.inf

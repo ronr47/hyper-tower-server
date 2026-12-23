@@ -167,3 +167,4 @@ mod tests {
         assert_eq!(slots[0].backend_id, 1);
     }
 }
+pub mod bandit;
