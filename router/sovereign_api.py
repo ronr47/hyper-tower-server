@@ -433,6 +433,22 @@ def _select_hemisphere(messages: list[dict], requested_model: str) -> tuple[str,
     total_chars = sum(len(str(m.get("content", ""))) for m in messages)
     has_code = any(marker in last_text for marker in _CODE_MARKERS)
 
+    try:
+        import sys as _sys
+        from pathlib import Path as _Path
+        _root_s = str(_Path(__file__).resolve().parent.parent)
+        if _root_s not in _sys.path:
+            _sys.path.insert(0, _root_s)
+        import sovereign_bandit_hook as _sbh
+        _arm = _sbh.select_arm(prompt_chars=total_chars, has_code=has_code) if hasattr(_sbh, "select_arm") else None
+        if _arm == "npu":
+            return _NPU_URL, "qwen2.5-1.5b-npu", "bandit:npu"
+        if _arm == "vulkan":
+            return _VULKAN_URL, "local-model", "bandit:vulkan"
+    except Exception as _exc:
+        import sys as _sys
+        print(f"[SOVEREIGN-BANDIT] fallback to heuristic: {_exc!r}", file=_sys.stderr)
+
     if total_chars < 480 and not has_code:
         return _NPU_URL, "qwen2.5-1.5b-npu", "npu-reflex"
     if has_code:
