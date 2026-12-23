@@ -64,3 +64,4 @@ sforge-loop
 sforge_gate_cli
 .agent_history.json
 aletheia-ring/target/
+aletheia-ring/Cargo.lock
