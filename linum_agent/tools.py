@@ -12,12 +12,14 @@ import re
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, Optional, Tuple
 
+from .deps import inspect_dependencies
+from .ledger import scan_for_secrets
 from .policy import (
     MAX_FILE_BYTES,
     ScopeViolation,
     check_write_scope,
     iter_repo_files,
-    resolve_in_repo,
+    resolve_for_read,
 )
 from .txn import Transaction, sha256_file
 
@@ -32,6 +34,7 @@ SCHEMAS: Dict[str, Dict[str, Tuple[type, bool]]] = {
     "compile": {},
     "run_tests": {},
     "run_benchmark": {},
+    "inspect_dependencies": {"path": (str, False)},
     "verify_snapshot": {},
     "rollback_transaction": {},
     "request_operator_approval": {"summary": (str, True)},
@@ -106,16 +109,19 @@ class ToolDispatcher:
             return _fail(tool, 1, f"{exc.__class__.__name__}: {exc}", "tool_error")
 
     def _t_list_files(self, path: str = ".") -> ToolResult:
-        files, truncated = iter_repo_files(resolve_in_repo(self.repo, path))
+        files, truncated = iter_repo_files(resolve_for_read(self.repo, path))
         return _ok("list_files", "\n".join(files) + ("\n[truncated]" if truncated else ""))
 
     def _t_read_file(self, path: str) -> ToolResult:
-        target = resolve_in_repo(self.repo, path)
+        target = resolve_for_read(self.repo, path)
         if not target.is_file():
             return _fail("read_file", 1, f"not a file: {path}", "missing_file")
         if target.stat().st_size > MAX_FILE_BYTES:
             return _fail("read_file", 1, f"file exceeds {MAX_FILE_BYTES} bytes: {path}", "file_too_large")
-        return _ok("read_file", target.read_text(encoding="utf-8", errors="replace"))
+        text = target.read_text(encoding="utf-8", errors="replace")
+        if scan_for_secrets(text):
+            return _fail("read_file", 13, f"read denied: secret-like content in {path}", "secret_content")
+        return _ok("read_file", text)
 
     def _t_search_source(self, needle: str) -> ToolResult:
         files, _ = iter_repo_files(self.repo, limit=5000)
@@ -125,7 +131,7 @@ class ToolDispatcher:
             if p.suffix not in SEARCH_SUFFIXES or p.stat().st_size > MAX_FILE_BYTES:
                 continue
             for n, line in enumerate(p.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
-                if needle in line:
+                if needle in line and not scan_for_secrets(line):
                     hits.append(f"{rel}:{n}:{line[:200]}")
                     if len(hits) >= 200:
                         return _ok("search_source", "\n".join(hits) + "\n[truncated]")
@@ -160,6 +166,11 @@ class ToolDispatcher:
 
     def _t_run_tests(self) -> ToolResult:
         return self._sandbox("run_tests", self.commands.get("test", ""), required=True)
+
+    def _t_inspect_dependencies(self, path: str = ".") -> ToolResult:
+        rows, errors = inspect_dependencies(resolve_for_read(self.repo, path), path)
+        return ToolResult("inspect_dependencies", not errors, 0 if not errors else 1, "\n".join(rows),
+                          "\n".join(errors), _digest("\n".join(rows)), "manifest_parse_error" if errors else "")
 
     def _t_run_benchmark(self) -> ToolResult:
         return self._sandbox("run_benchmark", self.commands.get("bench", ""), required=True)

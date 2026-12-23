@@ -69,3 +69,28 @@ The fixture tests were checked by mutation. Making VETO non-blocking failed 3 te
 - **specsh branch.** `--exec` lives on specsh branch feat/specsh-exec-cli (b999075), which is not yet merged or pushed.
 - **HTLFS integrity.** File modes are not preserved. The per-entry check is FNV-1a, so the agent adds its own SHA-256 comparison.
 - **File size.** pipeline.py is 229 lines, over the 200-line target. It was kept as one unit so that stage control flow stays readable.
+
+## Increment 2: runtime hardening (branch claude/linum-runtime-hardening)
+
+What changed:
+- Reads are now covered by the protected-path policy: keys, credentials, VCS internals, caches, build output and other worktrees are never listed or read.
+- Discovery is bounded.
+- New `inspect_dependencies` tool.
+- New HTTP transport that never follows redirects and has no proxy path.
+- Requests stream, with a total deadline and cancellation in the middle of a request.
+- Context capacity comes from `/slots` and `/props`, and prompt tokens are counted exactly before each call.
+- Deterministic candidate gates that model votes cannot override.
+- A candidate manifest that binds the task, transaction, baseline, candidate, snapshot, permissions, build and test evidence and review receipts.
+- The exec branch is cleaned up after commit.
+
+Layer-by-layer status is in `ARCHITECTURE.md`.
+
+| Check | Command or test | Result |
+|---|---|---|
+| Unit and regression tests | `python3 -m unittest discover -s linum_agent/tests -t . -p 'test_unit*.py'` | Ran 37, OK |
+| Mutation: gate disabled | `gates.candidate_findings` returns [] | Caught: a candidate with a leaked key would reach approval |
+| Mutation: deadline watchdog disabled | `localhttp._Watchdog` never fires | Caught by test_total_deadline_not_per_read |
+| Mutation: branch not cleaned after commit | discard targets the wrong branch | Caught by the happy-path assertion |
+| Live suite, real qwen3-8b on :18080 plus specsh | `LINUM_LIVE=1 SPECSH_BIN=~/.cargo/bin/specsh python3 -m unittest linum_agent.tests.test_live -v` | Ran 3, OK in 256.6 s, then approved and COMMITTED |
+| Token count matches the server | `/apply-template` + `/tokenize` against `usage.prompt_tokens` | 36 = 36 (MEASURED) |
+| Live streamed throughput | 6 agent calls | 4.9–6.0 tok/s, 3.2–10.1 s per call (MEASURED; the host was also running the job) |

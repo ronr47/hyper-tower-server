@@ -14,6 +14,7 @@ import shutil
 import stat
 import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
@@ -27,6 +28,11 @@ class FakeLLM:
         self.responder, self.model, self.n_ctx, self.slots = responder, model, n_ctx, slots
         self.returned_model = returned_model or model
         self.calls: List[Dict[str, str]] = []
+        self.max_tokens_seen: List[Optional[int]] = []
+        self.stream_delay = 0.0         # seconds between SSE chunks (deadline / cancel tests)
+        self.truncate_stream = False    # omit [DONE]
+        self.redirect_to: Optional[str] = None
+        self.prompt_tokens: Optional[int] = None  # override /tokenize count (budget tests)
         self.active = 0
         self.max_active = 0
         self._lock = threading.Lock()
@@ -54,8 +60,43 @@ class FakeLLM:
                 else:
                     self._send({"error": "not found"}, 404)
 
+            def _sse(self, content: str, model: str) -> None:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                chunks = [{"choices": [{"index": 0, "delta": {"role": "assistant", "content": None},
+                                        "finish_reason": None}]}]
+                step = max(1, len(content) // 4)
+                chunks += [{"choices": [{"index": 0, "delta": {"content": content[i:i + step]}, "finish_reason": None}]}
+                           for i in range(0, len(content), step)]
+                chunks.append({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
+                chunks.append({"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+                               "timings": {"predicted_per_second": 50.0}})
+                try:
+                    for c in chunks:
+                        if fake.stream_delay:
+                            time.sleep(fake.stream_delay)
+                        self.wfile.write(f"data: {json.dumps({**c, 'model': model})}\n\n".encode())
+                        self.wfile.flush()
+                    if not fake.truncate_stream:
+                        self.wfile.write(b"data: [DONE]\n\n")
+                except (BrokenPipeError, ConnectionResetError):
+                    pass  # the client hung up (cancel/deadline tests): expected
+
             def do_POST(self) -> None:
                 req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                if self.path == "/apply-template":
+                    text = "".join(f"<{m['role']}>{m['content']}" for m in req["messages"])
+                    return self._send({"prompt": text})
+                if self.path == "/tokenize":
+                    n = fake.prompt_tokens if fake.prompt_tokens is not None else len(req["content"]) // 4
+                    return self._send({"tokens": list(range(n))})
+                if fake.redirect_to:
+                    self.send_response(302)
+                    self.send_header("Location", fake.redirect_to)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return None
                 system = req["messages"][0]["content"]
                 agent = system.split(":", 1)[0].replace("You are ", "").strip()
                 user = req["messages"][-1]["content"]
@@ -68,9 +109,13 @@ class FakeLLM:
                 finally:
                     with fake._lock:
                         fake.active -= 1
+                fake.max_tokens_seen.append(req.get("max_tokens"))
+                if req.get("stream"):
+                    return self._sse(content, fake.returned_model)
                 self._send({"model": fake.returned_model, "choices": [{"message": {"content": content}}],
                             "usage": {"prompt_tokens": 10, "completion_tokens": 5},
                             "timings": {"predicted_per_second": 50.0}})
+                return None
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), H)
         self.endpoint = f"http://127.0.0.1:{self.server.server_address[1]}"

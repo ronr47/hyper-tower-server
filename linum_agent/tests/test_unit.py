@@ -96,6 +96,7 @@ class PipelineTests(EngineCase):
         t = eng.approve(t.task_id, "op", t.candidate_hash)
         self.assertEqual(t.state, TaskState.COMMITTED, t.blocked_reason)
         self.assertEqual(self.repo_text(), GOOD)
+        self.assertFalse((eng.specsh.branch_base / t.branch_id).exists(), "exec branch discarded after commit")
         ok, n, err = eng.ledger.verify(eng.settings.ledger_path)
         self.assertTrue(ok, err)
 

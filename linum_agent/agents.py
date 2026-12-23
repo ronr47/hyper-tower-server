@@ -10,11 +10,12 @@ import json
 import os
 import threading
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from .admission import ProviderSpec, check_admission
+from .budget import BudgetError, fit
 from .config import AgentBudget, RoleModel
-from .inference import Completion, InferenceError, complete
+from .inference import Completion, InferenceError, complete, count_prompt_tokens
 from .ledger import AuditLedger
 from .models import AgentId
 from .scheduler import InferenceGate, QueueRejected
@@ -68,7 +69,8 @@ def parse_json_object(text: str) -> Optional[Dict[str, Any]]:
 class Agent:
     def __init__(self, agent_id: AgentId, model: RoleModel, budget: AgentBudget, gate: InferenceGate,
                  ledger: AuditLedger, min_ctx: int, timeout_s: float,
-                 context_capacity: Optional[int] = None) -> None:
+                 context_capacity: Optional[int] = None, cancel: Optional[threading.Event] = None,
+                 on_event: Optional[Callable[..., None]] = None, shared_model: bool = False) -> None:
         self.id = agent_id
         self.model = model
         self.budget = budget
@@ -77,10 +79,17 @@ class Agent:
         self.spec = ProviderSpec(model.provider, model.endpoint, model.model_id, min_ctx)
         self.timeout_s = timeout_s
         self.context_capacity = context_capacity
+        self.cancel = cancel
+        self.on_event = on_event
+        self.shared_model = shared_model  # disclosed: separate inference passes on one shared model
         self.system_prompt = f"{ROLE_PROMPTS[agent_id]} {UNTRUSTED_NOTE}{JSON_RULE}"
         self.history: List[Dict[str, str]] = []
         self.state = AgentState()
         self._lock = threading.Lock()
+
+    def _emit(self, kind: str, **data: object) -> None:
+        if self.on_event is not None:
+            self.on_event(kind, agent=self.id.value, task=self.state.task_id, **data)
 
     def begin_task(self, task_id: str) -> None:
         with self._lock:
@@ -102,16 +111,21 @@ class Agent:
                     {"role": "user", "content": prompt}]
         st.status = "QUEUED"
         try:
+            counted = count_prompt_tokens(self.model.provider, self.model.endpoint, messages)
+            decision = fit(cap, counted, self.context_capacity)
             with self.gate.acquire(f"{st.task_id}:{self.id.value}:{st.calls}"):
                 st.status = "INFERRING"
+                self._emit("agent_start", prompt_tokens=counted, max_tokens=decision.max_tokens)
                 res = complete(self.model.provider, self.model.endpoint, self.model.model_id, messages,
-                               cap, self.timeout_s, self.context_capacity)
-        except (InferenceError, QueueRejected) as exc:
+                               decision.max_tokens, self.timeout_s, self.context_capacity, self.cancel,
+                               lambda text: self._emit("agent_delta", text=text))
+        except (InferenceError, QueueRejected, BudgetError) as exc:
             st.status = "ERROR"
             self.ledger.append("agent_inference_error", {"agent": self.id.value, "task_id": st.task_id,
                                                          "code": exc.code, "error": str(exc)})
             raise AgentError(exc.code, str(exc)) from exc
         st.status = "READY"
+        self._emit("agent_done", completion_tokens=res.completion_tokens, finish_reason=res.finish_reason)
         st.calls += 1
         st.completion_tokens += res.completion_tokens or 0
         st.last = res
@@ -121,7 +135,9 @@ class Agent:
                   "endpoint": res.endpoint, "model_id": res.model_id, "prompt_tokens": res.prompt_tokens,
                   "completion_tokens": res.completion_tokens, "latency_ms": res.latency_ms,
                   "throughput_tok_s": res.throughput_tok_s, "context_capacity": res.context_capacity,
-                  "call_index": st.calls}
+                  "call_index": st.calls, "finish_reason": res.finish_reason, "streamed": res.streamed,
+                  "prompt_tokens_precount": decision.prompt_tokens, "max_tokens_granted": decision.max_tokens,
+                  "budget": decision.note, "shared_model_pass": self.shared_model}
         st.evidence.append(record)
         self.ledger.append("agent_inference", record)
         return res
