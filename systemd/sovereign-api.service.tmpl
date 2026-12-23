@@ -1,0 +1,26 @@
+[Unit]
+Description=Dellamarie Sovereign Substrate FastAPI Router (Self-Contained)
+After=network.target llama-server.service npu-server.service
+
+[Service]
+Type=simple
+WorkingDirectory=${SOVEREIGN_ROOT}
+EnvironmentFile=${SOVEREIGN_ROOT}/config/sovereign.env
+ExecStart=/home/ron/.venv-argon/bin/python ${SOVEREIGN_ROOT}/router/sovereign_api.py
+Environment=LOCAL_LLM_BASE_URL=${SOVEREIGN_VULKAN_URL}
+Environment=NPU_LLM_BASE_URL=${SOVEREIGN_NPU_URL}
+Environment=SOVEREIGN_HOST=${SOVEREIGN_HOST}
+Environment=SOVEREIGN_PORT=${SOVEREIGN_ROUTER_PORT}
+Environment=SOVEREIGN_LOG_PATH=${SOVEREIGN_LOG_PATH}
+Environment=SOVEREIGN_MEMORY_DB=${SOVEREIGN_MEMORY_DB}
+Restart=on-failure
+RestartSec=2
+StandardOutput=append:${SOVEREIGN_LOG_DIR}/sovereign-api.log
+StandardError=append:${SOVEREIGN_LOG_DIR}/sovereign-api.log
+ReadWritePaths=${ALETHEIA_RING_PATH} ${SOVEREIGN_DATA_DIR}
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target
