@@ -32,7 +32,6 @@ impl ActiveInferenceState {
         self.valence = (self.valence + 0.12 * (0.40 - self.free_energy)).clamp(-1.0, 1.0);
     }
 
-    #[allow(dead_code)]
     pub fn expected_free_energy(&self, candidate_obs: f64) -> f64 {
         let predicted_obs = self.mu.tanh();
         let risk = (candidate_obs - predicted_obs).powi(2);
@@ -62,6 +61,16 @@ mod tests {
         s.step(obs, dt);
         let e0 = s.free_energy;
         s.step(obs, dt);
-        assert!(s.free_energy <= e0, "free energy increased: {e0} -> {}", s.free_energy);
+        assert!(
+            s.free_energy <= e0,
+            "free energy increased: {e0} -> {}",
+            s.free_energy
+        );
+    }
+
+    #[test]
+    fn expected_free_energy_prefers_candidates_near_belief() {
+        let s = ActiveInferenceState::new(0.3, 1.0);
+        assert!(s.expected_free_energy(0.3) < s.expected_free_energy(1.5));
     }
 }

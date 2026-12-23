@@ -1,8 +1,16 @@
+#!/usr/bin/env python3
+"""Bounded reduction certificates for the {0,1,~,@} term-rewriting system.
+
+Explores every one-step reduct by BFS, cross-checks with a DFS oracle, and
+reports the normal forms (sinks). If the depth bound cuts off exploration the
+certificate says INCOMPLETE_FRONTIER instead of claiming a verdict.
+"""
+
 from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
-from typing import Dict, FrozenSet, List, Optional, Set, Tuple
+from typing import Dict, FrozenSet, List, Set, Tuple
 
 
 @dataclass(frozen=True)
@@ -119,20 +127,31 @@ def step_rules(t: Term) -> List[Tuple[str, Term]]:
     return out
 
 
-def bfs_reducts(start: Term, max_steps: int = 32) -> Tuple[Set[Term], List[Tuple[Term, str, Term]]]:
+def bfs_reducts(
+    start: Term, max_steps: int = 32
+) -> Tuple[Set[Term], List[Tuple[Term, str, Term]], bool]:
+    """Return (reachable terms, edges, truncated).
+
+    truncated is True when some term at the depth bound still had reducts, so
+    the reachable set (and any sink list derived from it) is incomplete.
+    """
     visited: Set[Term] = {start}
     edges: List[Tuple[Term, str, Term]] = []
+    truncated = False
     q: deque[Tuple[Term, int]] = deque([(start, 0)])
     while q:
         cur, depth = q.popleft()
+        steps = step_rules(cur)
         if depth >= max_steps:
+            if steps:
+                truncated = True
             continue
-        for rule, nxt in step_rules(cur):
+        for rule, nxt in steps:
             edges.append((cur, rule, nxt))
             if nxt not in visited:
                 visited.add(nxt)
                 q.append((nxt, depth + 1))
-    return visited, edges
+    return visited, edges, truncated
 
 
 def dfs_reducts(start: Term, max_depth: int = 6) -> FrozenSet[Term]:
@@ -154,20 +173,20 @@ def dfs_reducts(start: Term, max_depth: int = 6) -> FrozenSet[Term]:
 def certify_term(expr: str, max_steps: int = 24) -> Dict[str, object]:
     root = parse_term(expr)
     opt = optimize_ast(root)
-    bfs_set, edges = bfs_reducts(root, max_steps=max_steps)
+    bfs_set, edges, truncated = bfs_reducts(root, max_steps=max_steps)
     dfs_set = dfs_reducts(root, max_depth=min(6, max_steps))
 
     # Differential check on shared reachable subset
     oracle_mismatch = not dfs_set.issubset(bfs_set)
 
-    # Identify sinks (irreducible terms in reachable set)
-    out_deg: Dict[Term, int] = {t: 0 for t in bfs_set}
-    for src, _, _ in edges:
-        out_deg[src] = out_deg.get(src, 0) + 1
-    sinks = sorted([t for t, deg in out_deg.items() if deg == 0], key=str)
+    # Sinks are true normal forms: terms with no reduct at all. Unexpanded
+    # frontier terms at the depth bound are not sinks.
+    sinks = sorted((t for t in bfs_set if not step_rules(t)), key=str)
 
     if oracle_mismatch:
         status = "ORACLE_MISMATCH"
+    elif truncated:
+        status = "INCOMPLETE_FRONTIER"
     elif len(sinks) <= 1 and len(bfs_set) > 0:
         status = "CERTIFIED_JOINABLE_FRONTIER"
     else:
@@ -182,8 +201,11 @@ def certify_term(expr: str, max_steps: int = 24) -> Dict[str, object]:
         "edge_count": len(edges),
         "sinks": [str(s) for s in sinks],
         "oracle_mismatch": oracle_mismatch,
+        "truncated": truncated,
+        "max_steps": max_steps,
     }
-    assert verify_certificate(cert), "Certificate self-check failed"
+    if not verify_certificate(cert):
+        raise RuntimeError(f"Certificate self-check failed: {cert}")
     return cert
 
 
@@ -192,6 +214,8 @@ def verify_certificate(cert: Dict[str, object]) -> bool:
     sinks = cert["sinks"]
     if cert["oracle_mismatch"]:
         return status == "ORACLE_MISMATCH"
+    if cert.get("truncated"):
+        return status == "INCOMPLETE_FRONTIER"
     if status == "CERTIFIED_JOINABLE_FRONTIER":
         return isinstance(sinks, list) and len(sinks) <= 1
     if status == "CERTIFIED_DIVERGENT":

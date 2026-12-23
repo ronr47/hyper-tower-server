@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO="/home/ron/src/linum/hyper-tower-server"
+REPO="${VXNQR_REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 PROFILE_DIR="${BRAVE_LEO_PROFILE_DIR:-/tmp/brave-leo-isolated-profile}"
 EXPECTED_MODEL="${EXPECTED_MODEL:-qwen3-8b}"
 MIN_CTX="${MIN_CTX:-8192}"
-RECEIPT_FILE="/tmp/brave-leo-admission.receipt"
+RECEIPT_FILE="${XDG_RUNTIME_DIR:-/tmp}/brave-leo-admission.receipt"
 BROWSER_BIN="${BRAVE_BIN:-brave-browser}"
 EXPECTED_SHA256="${BRAVE_SHA256:-}"
 REQUIRE_PIN="${BRAVE_REQUIRE_PIN:-0}"
@@ -52,6 +52,9 @@ unset HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy || true
 export NO_PROXY="127.0.0.1,localhost"
 export no_proxy="127.0.0.1,localhost"
 
+# A receipt left over from an earlier run must never satisfy the check below.
+rm -f "$RECEIPT_FILE"
+
 python3 "$REPO/tools/inference_admission.py" \
   --host 127.0.0.1 \
   --port 18080 \
@@ -70,5 +73,4 @@ chmod 0700 "$PROFILE_DIR"
 
 exec "$REAL_BIN" \
   --user-data-dir="$PROFILE_DIR" \
-  --no-first-run \
-  --proxy-bypass-list="<-loopback>"
+  --no-first-run

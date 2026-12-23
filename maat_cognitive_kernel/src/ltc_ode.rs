@@ -2,8 +2,8 @@
 pub struct LtcNetwork {
     pub state: Vec<f64>,
     pub tau: f64,
-    #[allow(dead_code)]
-    pub leak: f64,
+    /// Reversal potential the gated conductance drives each unit toward.
+    pub reversal: f64,
     pub ternary_weights: Vec<i8>,
     pub hebb_slow: Vec<f64>,
 }
@@ -23,7 +23,7 @@ impl LtcNetwork {
         Self {
             state: vec![0.0; n],
             tau,
-            leak: 0.1,
+            reversal: 0.8,
             ternary_weights,
             hebb_slow: vec![0.0; n * n],
         }
@@ -31,27 +31,38 @@ impl LtcNetwork {
 
     pub fn step_ode(&mut self, input: &[f64], dt: f64) {
         let n = self.state.len();
-        let mut next = vec![0.0; n];
-        for i in 0..n {
-            let mut syn = 0.0;
-            for j in 0..n {
-                syn += (self.ternary_weights[i * n + j] as f64) * self.state[j];
-            }
-            let inp = input.get(i).copied().unwrap_or(0.0);
-            let f_gate = 1.0 / (1.0 + (-(syn + inp)).exp());
-            let dx = -((1.0 / self.tau + f_gate) * self.state[i]) + f_gate * 0.8;
-            next[i] = (self.state[i] + dt * dx).clamp(-1.0, 1.0);
+        if n == 0 {
+            return;
         }
+        let next: Vec<f64> = self
+            .ternary_weights
+            .chunks_exact(n)
+            .zip(&self.state)
+            .enumerate()
+            .map(|(i, (row, &x_i))| {
+                let syn: f64 = row
+                    .iter()
+                    .zip(&self.state)
+                    .map(|(&w, &x_j)| f64::from(w) * x_j)
+                    .sum();
+                let inp = input.get(i).copied().unwrap_or(0.0);
+                let f_gate = 1.0 / (1.0 + (-(syn + inp)).exp());
+                let dx = -((1.0 / self.tau + f_gate) * x_i) + f_gate * self.reversal;
+                (x_i + dt * dx).clamp(-1.0, 1.0)
+            })
+            .collect();
         self.hebbian_consolidate(&next, 0.02);
         self.state = next;
     }
 
     pub fn hebbian_consolidate(&mut self, y: &[f64], eta: f64) {
         let n = self.state.len();
-        for i in 0..n {
-            for j in 0..n {
-                let dw = eta * y[i] * self.state[j];
-                self.hebb_slow[i * n + j] = 0.99 * self.hebb_slow[i * n + j] + dw;
+        if n == 0 {
+            return;
+        }
+        for (row, &y_i) in self.hebb_slow.chunks_exact_mut(n).zip(y) {
+            for (h, &x_j) in row.iter_mut().zip(&self.state) {
+                *h = 0.99 * *h + eta * y_i * x_j;
             }
         }
     }
@@ -69,5 +80,12 @@ mod tests {
             net.step_ode(&inp, 0.02);
         }
         assert!(net.state.iter().all(|v| v.is_finite() && v.abs() <= 1.0));
+    }
+
+    #[test]
+    fn empty_network_step_is_a_no_op() {
+        let mut net = LtcNetwork::new(0, 1.5);
+        net.step_ode(&[], 0.02);
+        assert!(net.state.is_empty());
     }
 }

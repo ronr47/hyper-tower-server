@@ -18,9 +18,11 @@ fn main() {
         ltc.step_ode(&[obs; 16], 0.03);
     }
     println!(
-        "F={:.4} MU={:.4} HDC_SIM={:.4}",
+        "F={:.4} MU={:.4} EFE={:.4} LTC0={:.4} HDC_SIM={:.4}",
         ai.free_energy,
         ai.mu,
+        ai.expected_free_energy(0.5),
+        ltc.state[0],
         bound.bind(&k).cosine_similarity(&v)
     );
 }

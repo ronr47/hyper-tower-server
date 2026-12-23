@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -160,10 +161,15 @@ def check_sda_holders() -> GateResult:
     return GateResult("DISK_SDA", "/dev/sda", "WARN", f"RO={ro} holders={len(holders)}", _ms(t0))
 
 
+def _direct_opener() -> urllib.request.OpenerDirector:
+    """Opener that ignores HTTP(S)_PROXY so loopback probes never leave the host."""
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def check_slots_endpoint(url: str) -> GateResult:
     t0 = time.monotonic()
     try:
-        with urllib.request.urlopen(url, timeout=2.0) as resp:
+        with _direct_opener().open(url, timeout=2.0) as resp:
             body = resp.read(256).decode("utf-8", errors="replace").strip()
             return GateResult("SLOTS_18080", url, "PASS", f"HTTP {resp.status} len={len(body)}", _ms(t0))
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
@@ -384,12 +390,15 @@ def render_report(
 def detect_branch(repo: Path) -> str:
     if not shutil.which("git"):
         return "detached/no-git"
-    proc = subprocess.run(
-        ["git", "-C", str(repo), "rev-parse", "--abbrev-ref", "HEAD"],
-        capture_output=True,
-        text=True,
-        timeout=2,
-    )
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "--abbrev-ref", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return "unknown"
     return proc.stdout.strip() if proc.returncode == 0 else "unknown"
 
 
@@ -417,19 +426,28 @@ def check_inference_admission(
 ) -> GateResult:
     t0 = time.monotonic()
     req = urllib.request.Request(models_url, headers={"Accept": "application/json"})
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with opener.open(req, timeout=2.0) as resp:
+        with _direct_opener().open(req, timeout=2.0) as resp:
             payload = json.loads(resp.read().decode("utf-8", errors="replace"))
     except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
         return GateResult("LLM_ADMIT_18080", models_url, "FAIL", exc.__class__.__name__, _ms(t0))
 
-    entries = payload.get("data") or []
-    match = next((m for m in entries if m.get("id") == expected_model), None)
+    entries = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(entries, list):
+        return GateResult("LLM_ADMIT_18080", models_url, "FAIL", "bad-schema:no data[]", _ms(t0))
+    match = next(
+        (m for m in entries if isinstance(m, dict) and m.get("id") == expected_model),
+        None,
+    )
     if match is None:
         return GateResult("LLM_ADMIT_18080", models_url, "FAIL", f"missing:{expected_model}", _ms(t0))
 
-    n_ctx = int(((match.get("meta") or {}).get("n_ctx")) or 0)
+    meta = match.get("meta")
+    raw_ctx = meta.get("n_ctx") if isinstance(meta, dict) else None
+    try:
+        n_ctx = int(raw_ctx or 0)
+    except (TypeError, ValueError):
+        return GateResult("LLM_ADMIT_18080", models_url, "FAIL", f"bad-n_ctx:{raw_ctx!r}"[:48], _ms(t0))
     if n_ctx < min_ctx:
         return GateResult("LLM_ADMIT_18080", models_url, "WARN", f"{expected_model} n_ctx={n_ctx}<{min_ctx}", _ms(t0))
 
@@ -441,9 +459,8 @@ def check_inference_admission_gate(args: argparse.Namespace) -> GateResult:
     if not getattr(args, "check_inference_admission", False):
         return GateResult("INFERENCE_ADMISSION", str(args.slots_url), "SKIP", "disabled", None)
     tools_dir = Path(__file__).resolve().parent
-    import sys as _sys
-    if str(tools_dir) not in _sys.path:
-        _sys.path.insert(0, str(tools_dir))
+    if str(tools_dir) not in sys.path:
+        sys.path.insert(0, str(tools_dir))
     try:
         from inference_admission import AdmissionConfig, check_inference_admission
     except ImportError as exc:
@@ -466,29 +483,40 @@ def check_inference_admission_gate(args: argparse.Namespace) -> GateResult:
     return GateResult("INFERENCE_ADMISSION", f"{args.admission_host}:{args.admission_port}", "FAIL", f"{codes} {evidence}", _ms(t0))
 
 
+def models_url_for(slots_url: str) -> str:
+    """Derive the OpenAI-compatible /v1/models URL from the --slots-url server."""
+    parts = urllib.parse.urlsplit(slots_url)
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, "/v1/models", "", ""))
+
+
 def _run_once(repo: Path, args: argparse.Namespace) -> List[GateResult]:
-    models_url = args.slots_url.rsplit("/", 1)[0] + "/v1/models" if args.slots_url.endswith("/slots") else "http://127.0.0.1:18080/v1/models"
+    models_url = args.models_url or models_url_for(args.slots_url)
     return [
         check_shield_hash(repo, args.shield_sha256),
         check_cargo_workspace(repo),
         check_cargo_test(repo, enabled=args.run_cargo_test, timeout_s=args.cargo_timeout),
         check_sda_holders(),
         check_slots_endpoint(args.slots_url),
-        check_inference_admission(args.models_url, args.expected_model),
+        check_inference_admission(
+            models_url=models_url,
+            expected_model=args.expected_model,
+            min_ctx=args.min_ctx,
+        ),
         check_inference_admission_gate(args),
     ]
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="VXNQR substrate gate reporter")
-    parser.add_argument("--repo", default="/home/ron/src/linum/hyper-tower-server")
+    parser.add_argument("--repo", default=str(Path(__file__).resolve().parent.parent))
     parser.add_argument(
         "--shield-sha256",
         default="d7f5321544de144f5e0257a4a6b8b39be90964287afa03d8f7c99aa27a5fd03f",
     )
     parser.add_argument("--slots-url", default="http://127.0.0.1:18080/slots")
-    parser.add_argument("--models-url", default="http://127.0.0.1:18080/v1/models")
-    parser.add_argument("--expected-model", default="qwen3-8b")
+    parser.add_argument("--models-url", default=None, help="Default: <slots-url server>/v1/models")
+    parser.add_argument("--expected-model", default="qwen3-8b", help="Model id that must be served")
+    parser.add_argument("--min-ctx", type=int, default=8192, help="Minimum n_ctx for LLM admission")
     parser.add_argument("--run-cargo-test", action="store_true")
     parser.add_argument("--cargo-timeout", type=float, default=120.0)
     parser.add_argument("--watch", action="store_true", help="Poll gates continuously in place")
