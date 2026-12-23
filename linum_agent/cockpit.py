@@ -63,6 +63,11 @@ class Cockpit:
                            f"tok={ag.state.completion_tokens} "
                            f"tps={last.throughput_tok_s if last and last.throughput_tok_s else UNKNOWN} "
                            f"lat={f'{last.latency_ms:.0f}ms' if last else UNKNOWN}")
+                live = " ".join(self.e.streams.get(a.value, "").split())
+                if live:
+                    out.append(f"    > {live[-200:]}")
+            out.append("(all six roles are separate inference passes on one shared model)"
+                       if len({str(ag.model) for ag in self.e.agents.values()}) == 1 and self.e.agents else "")
             return out
         if name == "queue":
             g = self.e.gate.snapshot() if self.e.gate else {"slots": UNKNOWN}

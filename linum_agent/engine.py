@@ -4,12 +4,15 @@ operator approval (promotion) and rejection (verified rollback)."""
 from __future__ import annotations
 
 import json
+import os
 import threading
+import time
 import uuid
 from collections import deque
 from pathlib import Path
 from typing import Deque, Dict, List, Optional
 
+from . import gates
 from .admission import AdmissionDecision, ProviderSpec, live_admission
 from .agents import Agent
 from .config import Settings
@@ -18,7 +21,9 @@ from .ledger import AuditLedger
 from .models import ALL_AGENTS, AgentId, TaskRecord, TaskState
 from .scheduler import InferenceGate
 from .specsh import Specsh, discover_specsh
-from .txn import Transaction, sha256_file
+from .txn import Transaction
+
+STREAM_TAIL = 4000
 
 
 class SovereignEngine:
@@ -31,6 +36,7 @@ class SovereignEngine:
         self.agents: Dict[AgentId, Agent] = {}
         self.admissions: Dict[str, AdmissionDecision] = {}
         self.events: Deque[Dict[str, object]] = deque(maxlen=200)
+        self.streams: Dict[str, str] = {}
         self.cancel_event = threading.Event()
         self.current_task: Optional[str] = None
 
@@ -58,11 +64,18 @@ class SovereignEngine:
         if failures:
             return failures
         self.gate = InferenceGate(min_slots or 1, self.settings.max_queue, self.settings.queue_wait_s)
+        shared = len({str(self.settings.model_for(a)) for a in ALL_AGENTS}) == 1
+        if shared:
+            m = self.settings.model_for(ALL_AGENTS[0])
+            self.ledger.append("model_disclosure", {"note": "all six roles are separate inference passes on one "
+                                                            "shared model", "model": m.model_id,
+                                                    "endpoint": m.endpoint, "slots": min_slots})
         for agent in ALL_AGENTS:
             m = self.settings.model_for(agent)
             facts = self.admissions[f"{m.provider}|{m.endpoint}|{m.model_id}"].facts
             self.agents[agent] = Agent(agent, m, self.settings.budget_for(agent), self.gate, self.ledger, 8192,
-                                       self.settings.request_timeout_s, facts.context_capacity if facts else None)
+                                       self.settings.request_timeout_s, facts.context_capacity if facts else None,
+                                       self.cancel_event, self.record_event, shared)
         return []
 
     # ---- tasks --------------------------------------------------------------------
@@ -82,7 +95,13 @@ class SovereignEngine:
         return ids
 
     def record_event(self, kind: str, **data: object) -> None:
-        self.events.append({"kind": kind, **data})
+        if kind == "agent_delta":  # live token stream: bounded per-agent buffer, not the event log
+            agent = str(data.get("agent"))
+            self.streams[agent] = (self.streams.get(agent, "") + str(data.get("text", "")))[-STREAM_TAIL:]
+            return
+        if kind == "agent_start":
+            self.streams[str(data.get("agent"))] = ""
+        self.events.append({"kind": kind, "t": round(time.time(), 3), **data})
 
     def run(self, task_id: str) -> TaskRecord:
         from .pipeline import Pipeline
@@ -107,43 +126,55 @@ class SovereignEngine:
         return Transaction(self.settings.repo_root, self.specsh, self.settings.staging_dir, task.task_id,
                            task.target_paths)
 
-    def _staged_candidate(self, task: TaskRecord) -> Optional[Dict[str, str]]:
-        staged = self.settings.staging_dir / task.task_id / "candidate"
-        files: Dict[str, str] = {}
-        for rel, digest in task.candidate_files.items():
-            p = staged / rel
-            if sha256_file(p) != digest:
-                return None
-            files[rel] = p.read_text(encoding="utf-8")
-        return files
+    def _refuse(self, task: TaskRecord, state: TaskState, reason: str) -> TaskRecord:
+        transition_task(self.store, task, state, reason)
+        self.ledger.append("transition", {"task_id": task.task_id, "to": state.value, "reason": reason})
+        return task
 
     def approve(self, task_id: str, operator: str, candidate_hash: str) -> TaskRecord:
+        """L12: promote only the exact candidate the operator named, after every binding re-checks."""
         task = self.store.load(task_id)
         if task.state != TaskState.AWAITING_OPERATOR_APPROVAL:
             raise RuntimeError(f"{task_id} is {task.state.value}, not awaiting approval")
         if candidate_hash != task.candidate_hash:
             raise RuntimeError("approval names a different candidate hash; refusing")
-        rec = {"task_id": task_id, "operator": operator, "candidate_hash": candidate_hash}
-        (self.settings.approvals_dir / f"{task_id}.json").write_text(json.dumps(rec), encoding="utf-8")
-        self.ledger.append("operator_approval", rec)
         txn = self._txn(task)
         if txn.baseline(task.baseline_files) != task.baseline_files:
-            transition_task(self.store, task, TaskState.BLOCKED, "repository scope changed since baseline")
-            return task
-        files = self._staged_candidate(task)
-        if files is None:
-            transition_task(self.store, task, TaskState.FAILED, "staged candidate does not match recorded hashes")
-            return task
+            return self._refuse(task, TaskState.BLOCKED, "repository scope changed since baseline")
+        try:
+            files = txn.read_staged(task.candidate_files)
+        except (ValueError, OSError) as exc:
+            return self._refuse(task, TaskState.FAILED, f"staged candidate unverifiable: {exc}")
+        findings = gates.candidate_findings(self.settings.repo_root, task.target_paths, files)
+        if findings:
+            task.security_findings = findings
+            return self._refuse(task, TaskState.BLOCKED, f"deterministic gate at promotion: {'; '.join(findings)}")
+        problems = gates.manifest_problems(task)
+        if problems or gates.manifest_hash(task) != task.candidate_manifest_hash:
+            why = "; ".join(problems) or "manifest hash changed since review"
+            return self._refuse(task, TaskState.BLOCKED, f"candidate manifest invalid: {why}")
+        rec = {"task_id": task_id, "transaction_id": task.transaction_id, "operator": operator,
+               "candidate_hash": candidate_hash, "manifest_hash": task.candidate_manifest_hash}
+        path = self.settings.approvals_dir / f"{task_id}.json"
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(rec, fh)
+        self.ledger.append("operator_approval", rec)
         res = txn.promote(task.branch_id + "-promote", files, task.candidate_files)
-        self.ledger.append("promotion", {"task_id": task_id, "exit_code": res.exit_code, "report": res.report,
+        self.ledger.append("promotion", {"task_id": task_id, "transaction_id": task.transaction_id,
+                                         "exit_code": res.exit_code, "report": res.report,
                                          "stderr_tail": res.stderr[-2000:]})
         if res.ok:
             task.operator_approved = True
-            transition_task(self.store, task, TaskState.COMMITTED, "operator approved; specsh --commit verified")
-        else:
-            reason = "sandbox unavailable" if not res.sandbox_ok else f"promotion failed exit={res.exit_code}"
-            transition_task(self.store, task, TaskState.BLOCKED if not res.sandbox_ok else TaskState.FAILED, reason)
-        return task
+            dis = self.specsh.discard(task.branch_id)  # the build/test branch is spent once promoted
+            gone = not (self.specsh.branch_base / task.branch_id).exists()
+            self.ledger.append("branch_cleanup", {"task_id": task_id, "branch": task.branch_id,
+                                                  "discard_exit": dis.exit_code, "branch_gone": gone})
+            return self._refuse(task, TaskState.COMMITTED,
+                                "operator approved; specsh --commit applied; post-promotion sha256 verified; "
+                                f"exec branch cleaned={gone}")
+        reason = "sandbox unavailable" if not res.sandbox_ok else f"promotion failed exit={res.exit_code}"
+        return self._refuse(task, TaskState.BLOCKED if not res.sandbox_ok else TaskState.FAILED, reason)
 
     def reject(self, task_id: str, operator: str) -> TaskRecord:
         task = self.store.load(task_id)

@@ -4,15 +4,16 @@ repair rounds. Every transition carries a reason; every stop is a named failure 
 
 from __future__ import annotations
 
+import uuid
 from typing import Any, Dict, List, Optional
 
-from . import prompts
+from . import gates, prompts, tribunal
 from .agents import AgentError, parse_json_object
 from .fsm import ALLOWED_TRANSITIONS, transition_task
-from .models import ALL_AGENTS, AgentId, ReviewRecord, TaskState, Verdict
-from .review import evaluate_reviews, parse_review, stale_reviews
+from .models import ALL_AGENTS, AgentId, TaskState
+from .review import stale_reviews
 from .tools import ToolDispatcher, ToolResult
-from .txn import digest_map, git_head
+from .txn import digest_map, git_head, sha256_file
 
 S = TaskState
 
@@ -66,7 +67,7 @@ class Pipeline:
         try:
             res = self.e.agents[agent].ask(prompt, max_tokens)
         except AgentError as exc:
-            state = S.DENIED if exc.code == "ADMISSION_DENIED" else S.BLOCKED
+            state = {"ADMISSION_DENIED": S.DENIED, "CANCELLED": S.INTERRUPTED}.get(exc.code, S.BLOCKED)
             raise Stop(state, f"{agent.value} inference failed: {exc}") from exc
         obj = parse_json_object(res.content)
         return obj if obj is not None else {"_malformed": res.content[:500]}
@@ -94,6 +95,8 @@ class Pipeline:
         self.tools.baseline = self.txn.baseline(self.t.target_paths)
         self.t.baseline_files = dict(self.tools.baseline)
         self.t.baseline_hash = digest_map(self.t.baseline_files, git_head(self.e.settings.repo_root))
+        self.t.transaction_id = self.t.transaction_id or f"txn_{uuid.uuid4().hex[:16]}"
+        self.t.tool_permissions = list(gates.TOOL_PERMISSIONS)
         for a in ALL_AGENTS:
             self.e.agents[a].begin_task(self.t.task_id)
         files: Dict[str, Optional[str]] = {}
@@ -148,21 +151,37 @@ class Pipeline:
                     raise Stop(S.BLOCKED, r.stderr)
                 raise Repair([f"patch rejected: {r.stderr}"])
         self.set_candidate()
-        self.go(S.SNAPSHOT_VERIFICATION, f"candidate {self.t.candidate_hash[:12]} staged")
+        findings = gates.candidate_findings(self.e.settings.repo_root, self.t.target_paths, self.tools.candidate)
+        self.t.security_findings = findings
+        if findings:
+            self.e.ledger.append("security_gate", {"task_id": self.t.task_id, "candidate": self.t.candidate_hash,
+                                                   "findings": findings})
+            raise Repair([f"deterministic gate (not overridable by votes): {f}" for f in findings])
+        self.go(S.SNAPSHOT_VERIFICATION, f"candidate {self.t.candidate_hash[:12]} staged; gates clean")
         snap = self.tool("verify_snapshot")
         self.t.snapshot_receipt, self.t.snapshot_verified = snap.stdout, snap.ok
         if not snap.ok:
             raise Stop(S.BLOCKED, f"snapshot verification failed: {snap.stderr}")
+        self.t.snapshot_hash = sha256_file(self.e.settings.snapshots_dir / f"{self.t.task_id}.ll") or ""
         self.go(S.BUILDING, "snapshot verified")
         self.exec_stage("compile", "build")
         self.go(S.TESTING, "build passed in sandbox")
         self.exec_stage("run_tests", "test")
         self.go(S.REVIEWING, "tests passed in sandbox")
-        self.review_stage()
-        self.go(S.ASSESSING, "five non-author PASS votes and execution checks passed")
-        self.assess_stage()
+        try:
+            tribunal.review(self)
+            self.go(S.ASSESSING, "deterministic gates, five non-author PASS votes and execution checks passed")
+            tribunal.assess(self)
+        except tribunal.TribunalRejected as rej:
+            raise Repair(rej.objections) from rej
+        problems = gates.manifest_problems(self.t)
+        if problems:
+            raise Stop(S.BLOCKED, f"candidate manifest incomplete: {'; '.join(problems)}")
+        self.t.candidate_manifest_hash = gates.manifest_hash(self.t)
+        self.e.ledger.append("candidate_manifest", {**gates.manifest(self.t),
+                                                    "manifest_hash": self.t.candidate_manifest_hash})
         note = self.tool("request_operator_approval", summary=self.t.title).stderr
-        self.go(S.AWAITING_OPERATOR_APPROVAL, note)
+        self.go(S.AWAITING_OPERATOR_APPROVAL, f"{note} manifest={self.t.candidate_manifest_hash}")
 
     def set_candidate(self) -> None:
         staged = self.txn.stage(self.tools.candidate)
@@ -173,48 +192,20 @@ class Pipeline:
                                                          "old_candidate": self.t.candidate_hash,
                                                          "new_candidate": new_hash})
             self.t.reviews = []
+        if new_hash != self.t.candidate_hash:
+            self.t.build_evidence, self.t.test_evidence, self.t.candidate_manifest_hash = {}, {}, ""
         self.t.candidate_files, self.t.candidate_hash = dict(staged), new_hash
 
     def exec_stage(self, tool: str, label: str) -> None:
         res = self.tool(tool)
         self.evidence[f"{label}_exit_{res.exit_code}"] = res.stdout + res.stderr
+        ev = gates.evidence_digest(label, res.exit_code, res.stdout + res.stderr)
+        setattr(self.t, f"{label}_evidence", {**ev, "candidate_hash": self.t.candidate_hash,
+                                              "command": getattr(self.e.settings, f"{label}_cmd")})
         if res.blocked_reason in ("sandbox_unavailable", "command_not_configured") or res.exit_code == 124:
             raise Stop(S.BLOCKED, f"{label} blocked: {res.blocked_reason or 'timeout'}")
         if not res.ok:
             raise Repair([f"{label} failed (exit {res.exit_code}): {prompts.tail(res.stderr or res.stdout, 800)}"])
-
-    def review_stage(self) -> None:
-        diff = self.tool("inspect_diff").stdout
-        self.evidence["diff"] = diff
-        for reviewer in ALL_AGENTS:
-            if reviewer == AgentId(self.t.author):
-                continue
-            obj = self.ask(reviewer, prompts.review_prompt(prompts.ROLE_FOCUS[reviewer.value], self.t.title,
-                                                           self.t.prompt, diff, self.exec_evidence()))
-            verdict, objections, ev = parse_review(None if "_malformed" in obj else obj)
-            rec = ReviewRecord(self.t.task_id, self.t.baseline_hash, self.t.candidate_hash, reviewer, verdict,
-                               ev, objections)
-            self.t.reviews.append(rec)
-            self.e.ledger.append("review_vote", {**rec.__dict__, "reviewer": reviewer.value, "verdict": verdict.value})
-        ok, why, active = evaluate_reviews(self.t.reviews, AgentId(self.t.author), self.t.baseline_hash,
-                                           self.t.candidate_hash, execution_checks_passed=True)
-        self.e.store.save(self.t)
-        if not ok:
-            raise Repair([f"{why}"] + [f"{r.reviewer.value}: {o}" for r in active if r.verdict != Verdict.PASS
-                                       for o in r.material_objections])
-
-    def exec_evidence(self) -> Dict[str, str]:
-        return {k: v for k, v in self.evidence.items() if k.startswith(("build_", "test_"))}
-
-    def assess_stage(self) -> None:
-        verdicts = [f"{r.reviewer.value}={r.verdict.value}" for r in self.t.reviews]
-        obj = self.ask(AgentId.ASSESSOR, prompts.assess_prompt(self.t.title, self.t.prompt, self.plan,
-                                                               self.evidence.get("diff", ""), verdicts,
-                                                               self.exec_evidence()))
-        verdict, objections, _ = parse_review(None if "_malformed" in obj else obj)
-        self.t.artifacts["assessment"] = {"verdict": verdict.value, "objections": objections}
-        if verdict != Verdict.PASS:
-            raise Repair([f"A06_ASSESSOR {verdict.value}: {'; '.join(objections)}"])
 
     def finish(self, state: TaskState, reason: str) -> None:
         self.t.blocked_reason = reason

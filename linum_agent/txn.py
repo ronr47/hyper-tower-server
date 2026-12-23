@@ -101,6 +101,17 @@ class Transaction:
             digests[rel] = hashlib.sha256(data).hexdigest()
         return digests
 
+    def read_staged(self, digests: Dict[str, str]) -> Dict[str, str]:
+        """The staged candidate bytes, each verified against its recorded SHA-256 (ValueError if not)."""
+        staged = self.dir / "candidate"
+        out: Dict[str, str] = {}
+        for rel, digest in sorted(digests.items()):
+            check_write_scope(self.repo, rel, self.scope)
+            if sha256_file(staged / rel) != digest:
+                raise ValueError(f"staged candidate does not match recorded sha256: {rel}")
+            out[rel] = (staged / rel).read_text(encoding="utf-8")
+        return out
+
     def _apply_script(self, files: Dict[str, str]) -> str:
         staged = self.dir / "candidate"
         lines = ["set -euo pipefail"]
