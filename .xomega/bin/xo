@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """xomega control plane. Append-only, hash-chained, no wall-clock in hashes."""
 import hashlib, json, pathlib, sys
+import os
 import re
 
 BASE = pathlib.Path(__file__).resolve().parents[1]
