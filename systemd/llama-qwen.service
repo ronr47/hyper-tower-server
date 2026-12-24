@@ -7,9 +7,9 @@ Type=simple
 Restart=on-failure
 RestartSec=3
 ExecStart=/home/ron/src/ai/llama.cpp/build-vulkan/bin/llama-server \
-  -m /home/ron/src/ai/models/Qwen3-8B-Q4_K_M.gguf \
+  -m /opt/models/Qwen3-8B-Q4_K_M.gguf \
   --host 127.0.0.1 --port 18080 --alias qwen3-8b \
-  -c 32768 -np 1 --jinja --flash-attn \
+  -c 8192 -np 1 --jinja --flash-attn on \
   --cache-type-k q8_0 --cache-type-v q8_0 \
   --chat-template-kwargs '{"enable_thinking":false}'
 

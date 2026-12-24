@@ -17,6 +17,14 @@
             "type": "command"
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "command": "python3 .xomega/hooks/post_tool.py",
+            "type": "command"
+          }
+        ]
       }
     ],
     "PreToolUse": [
@@ -37,6 +45,15 @@
           }
         ],
         "matcher": "Write|Edit|MultiEdit|NotebookEdit"
+      },
+      {
+        "hooks": [
+          {
+            "command": "python3 .xomega/hooks/pre_tool.py",
+            "type": "command"
+          }
+        ],
+        "matcher": "Write|Edit|MultiEdit|NotebookEdit"
       }
     ],
     "SessionStart": [
@@ -47,9 +64,25 @@
             "type": "command"
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "command": "python3 .xomega/hooks/session_start.py",
+            "type": "command"
+          }
+        ]
       }
     ],
     "Stop": [
+      {
+        "hooks": [
+          {
+            "command": "python3 .xomega/hooks/stop.py",
+            "type": "command"
+          }
+        ]
+      },
       {
         "hooks": [
           {
