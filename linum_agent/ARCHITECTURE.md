@@ -23,8 +23,8 @@ Verified substrate (2026-12-24, observed and not assumed):
 
 | Layer | Module(s) | Interface | Failure semantics | Bounds | Status |
 |---|---|---|---|---|---|
-| L00 Terminal interaction | cli.py, cockpit.py | `linum-agent <cmd>`; curses cockpit | Errors are shown in the status line and exit codes are non-zero | Telemetry refreshes about every 2 s | IMPLEMENTED (cockpit has no automated test) |
-| L01 Operator intent compiler | none | | | | NOT STARTED: the task is title, prompt and explicit scope |
+| L00 Terminal interaction | cli.py, cockpit.py, panes.py | `linum-agent <cmd>`; curses cockpit with panes F1–F8; `cockpit --headless` | Errors are shown in the status line and exit codes are non-zero; values not available show as UNKNOWN | Telemetry refreshes about every 2 s; layouts down to 40 columns | TESTED (fake screen); smoke-tested in a real pty at 100x30 and 50x20 |
+| L01 Operator intent compiler | intent.py (operator-authored, reviewed), engine.py | `compile_intent(...) -> IntentContract`; `create_task` | IntentValidationError, and nothing is persisted. Traversal, URLs, restricted or denied paths and an empty scope are rejected. An inferred scope must exist in the repo. | Title up to 120 characters, prompt up to 8000, repairs 0–5, optional token cap 16–4096 | TESTED |
 | L02 Persistent task scheduler | fsm.py, engine.py, scheduler.py | `StateStore`, `claim/release`, `InferenceGate` | Atomic saves; a crashed owner is detected through flock and marked INTERRUPTED | Queue of 16 with a 900 s wait | TESTED, LIVE |
 | L03 Semantic repository index | policy.py, deps.py, tools.py | `iter_repo_files`, `search_source`, `inspect_symbol`, `inspect_dependencies` | Denied paths raise ScopeViolation; manifest parse errors are reported | Depth 24, 400/5000 files, 512 KiB per file, 200 search hits | PARTIAL: bounded lexical discovery only, no semantic index |
 | L04 Context and token budget | budget.py, agents.py | `fit(requested, prompt_tokens, ctx)` | CONTEXT_OVERFLOW fails closed; an unverified count is recorded as unverified | 64-token margin, at least 64 completion tokens | TESTED, LIVE |
@@ -32,12 +32,12 @@ Verified substrate (2026-12-24, observed and not assumed):
 | L06 Six-agent kernel | agents.py, prompts.py, pipeline.py | `Agent.ask` | Per-agent call and token budgets; every request is a separate inference pass, and a shared model is disclosed in the ledger | Per-role budgets | TESTED, LIVE |
 | L07 Typed tool dispatcher | tools.py, deps.py | `ToolDispatcher.dispatch(name, args)` | invalid_tool_args, unauthorized_path, secret_content, sandbox_unavailable | Schema rejects unknown or extra arguments; commands come from the operator only | TESTED, LIVE |
 | L08 Speculative execution | specsh.py (+ specsh `--exec`) | `Specsh.exec/commit/discard` | Sandbox setup failure gives BLOCKED; there is never a host fallback | exec timeout 900 s; the process group is killed on timeout | TESTED, LIVE |
-| L09 Snapshot and transactions | txn.py, engine.py | `baseline`, `snapshot_and_verify`, `stage`, `read_staged`, `promote`, `rollback` | SHA-256 is verified after restore into scratch; a restore never targets the repo | | TESTED, LIVE |
+| L09 Snapshot and transactions | txn.py, promotion.py | `baseline`, `snapshot_and_verify`, `stage`, `read_staged`, `promote`, `restore_baseline_files`, `rollback` | SHA-256 is verified after restore into scratch. If the check after a commit fails, the verified baseline is restored from the snapshot and the task becomes FAILED. | | TESTED (fault injection), LIVE |
 | L10 Compile and verify | tools.py, pipeline.py | `compile`, `run_tests`, `run_benchmark` inside the sandbox | A non-zero exit triggers a repair round; timeout or a missing command gives BLOCKED | | TESTED, LIVE |
 | L11 Adversarial tribunal | tribunal.py, review.py, gates.py | `review`, `assess`, `candidate_findings` | Deterministic gates run before votes and cannot be overridden; VETO, BLOCK or malformed replies fail the round | 5 non-author reviews | TESTED, LIVE |
-| L12 Approval and promotion | engine.py, gates.py | `approve(task, operator, candidate_hash)` | The baseline, staged bytes, gates and manifest hash are re-checked before promotion | | TESTED, LIVE |
+| L12 Approval and promotion | promotion.py, gates.py | `approve(task, operator, candidate_hash)`, `reject` | The baseline, staged bytes, gates and manifest hash (which includes `contract_hash`) are re-checked before promotion. Failures after a commit are classified separately from sandbox outages. | | TESTED, LIVE |
 | L13 Audit ledger | ledger.py | `append`, `verify` | Chained SHA-256; tampering is detected; secrets are redacted | 4000-character fields | TESTED, LIVE |
-| L14 Session restoration | none | | | | NOT STARTED: task state persists, but there is no export, import or provider migration |
+| L14 Session restoration | session.py (operator-authored, reviewed), redact.py, session_validate.py, checkpoint.py | `linum-agent session export|import|migrate` | SessionError. Imported bundles are validated for type, size and paths. Tampering is detected by an unkeyed SHA-256. Imported in-flight tasks resume from DISCOVERING; imported candidates can never be promoted. | Bundles up to 4 MiB, lists up to 5000 items | TESTED; CLI exercised end to end |
 
 ## Transaction protocol mapping
 
@@ -59,8 +59,8 @@ A changed candidate clears its reviews, build and test evidence, and manifest ha
 
 ## Known limitations, ranked
 
-1. **Partially applied commit.** If the hash check after promotion fails, the repository has already been changed and the task becomes FAILED. Nothing automatically restores the verified baseline files over the changed scope yet.
-2. **Missing layers.** L01, L14 and the semantic part of L03 are not started.
-3. **Cockpit.** It still uses the older 10-pane layout, not the F1–F8 layout from the directive. It shows the live per-agent streams buffered by the engine (`engine.streams`), but has no syntax highlighting.
-4. **Ollama.** It uses a non-streaming request. It is still bounded by the total deadline and cancellation, but it has no live deltas or pre-count.
-5. **Module size.** `pipeline.py` (220 lines) and `tools.py` (209 lines) are over the 200-line target.
+1. **L03 semantic index.** There is still no semantic index; discovery is bounded lexical search only.
+2. **Session integrity.** The integrity hash is unkeyed. It detects corruption and accidental edits, not someone who re-hashes a bundle they can write. A keyed or signed variant would need a key distribution story across hosts.
+3. **Ollama.** It uses a non-streaming request. It is still bounded by the total deadline and cancellation, but it has no live deltas or pre-count.
+4. **Cockpit highlighting.** Highlighting is line-level (comment, keyword or string lines), not token-level.
+5. **Post-commit restore.** The restore covers only the candidate's paths, which is exactly what the upper-dir check permits specsh to write.

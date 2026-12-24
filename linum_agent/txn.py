@@ -7,12 +7,13 @@ The repository is never written except by `specsh --commit` after operator appro
 from __future__ import annotations
 
 import hashlib
+import os
 import shlex
 import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, Iterable, Optional, Tuple
 
 from .policy import MAX_FILE_BYTES, check_write_scope
 from .specsh import Specsh, SpecshResult
@@ -124,7 +125,8 @@ class Transaction:
         script = self._apply_script(files) + (f"\n{cmd}" if cmd.strip() else "")
         return self.specsh.exec(branch, self.repo, script, timeout_s)
 
-    def promote(self, branch: str, files: Dict[str, str], digests: Dict[str, str]) -> SpecshResult:
+    def promote(self, branch: str, files: Dict[str, str], digests: Dict[str, str],
+                baseline: Optional[Dict[str, Optional[str]]] = None) -> SpecshResult:
         """Apply-only exec (no build outputs), check the upper dir exactly, then --commit."""
         res = self.run(branch, files, "", 300.0)
         if not (res.ok and res.sandbox_ok):
@@ -133,11 +135,41 @@ class Transaction:
         found = {str(p.relative_to(upper)) for p in upper.rglob("*") if p.is_file()} if upper.is_dir() else set()
         if found != set(digests) or any(sha256_file(upper / r) != d for r, d in digests.items()):
             self.specsh.discard(branch)
-            return SpecshResult(res.argv, 65, "", f"upper dir mismatch: found={sorted(found)}")
+            return SpecshResult(res.argv, 65, "", f"upper dir mismatch: found={sorted(found)}",
+                                {"ok": False, "sandbox_ok": True, "repo_mutated": False})
         com = self.specsh.commit(branch, self.repo)
         if com.ok and any(sha256_file(self.repo / r) != d for r, d in digests.items()):
-            return SpecshResult(com.argv, 66, com.stdout, com.stderr + "\npost-commit hash mismatch")
+            restored, detail = (self.restore_baseline_files(baseline, digests) if baseline is not None
+                                else (False, "no baseline supplied; repository left as committed"))
+            return SpecshResult(com.argv, 66, com.stdout, f"{com.stderr}\npost-commit hash mismatch; {detail}",
+                                {"ok": False, "sandbox_ok": True, "repo_mutated": True,
+                                 "baseline_restored": restored, "detail": detail})
         return com
+
+    def restore_baseline_files(self, baseline: Dict[str, Optional[str]], paths: Iterable[str]) -> Tuple[bool, str]:
+        """Put the verified baseline back over `paths` after a failed promotion: re-restore the HTLFS
+        snapshot into scratch, re-verify every baseline sha256, copy atomically, then verify the repo."""
+        image = self.dir.parent.parent / "snapshots" / f"{self.task_id}.ll"
+        ev = self.verify_image(image, baseline)
+        if not ev.verified:
+            return False, f"baseline snapshot unusable ({ev.detail}); repository left as committed"
+        src = self.dir / "verify" / "scope"
+        paths = sorted(paths)
+        for rel in paths:
+            target = check_write_scope(self.repo, rel, self.scope)
+            if baseline.get(rel) is None:
+                if target.exists():
+                    target.unlink()  # file did not exist at baseline
+                continue
+            tmp = target.with_name(f".{target.name}.linum-restore")
+            shutil.copyfile(src / rel, tmp)
+            if target.exists():
+                os.chmod(tmp, target.stat().st_mode & 0o7777)
+            os.replace(tmp, target)
+        bad = [rel for rel in paths if sha256_file(self.repo / rel) != baseline.get(rel)]
+        if bad:
+            return False, f"baseline restore incomplete, sha256 mismatch: {bad}"
+        return True, f"baseline restored from verified snapshot over {len(paths)} path(s); sha256 verified"
 
     def rollback(self, branch: str, baseline: Dict[str, Optional[str]]) -> tuple:
         res = self.specsh.discard(branch)

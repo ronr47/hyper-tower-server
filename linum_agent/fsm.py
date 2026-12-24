@@ -86,7 +86,11 @@ class StateStore:
             os.close(dfd)
 
     def load(self, task_id: str) -> TaskRecord:
-        raw = json.loads(self.path_for(task_id).read_text(encoding="utf-8"))
+        return self.from_dict(json.loads(self.path_for(task_id).read_text(encoding="utf-8")))
+
+    @staticmethod
+    def from_dict(raw: dict) -> TaskRecord:
+        raw = dict(raw)
         raw["state"] = TaskState(raw["state"])
         raw["transitions"] = [TransitionRecord(**t) for t in raw.get("transitions", [])]
         raw["reviews"] = [ReviewRecord(**{**r, "reviewer": AgentId(r["reviewer"]), "verdict": Verdict(r["verdict"])})

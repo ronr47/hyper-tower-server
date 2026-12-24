@@ -55,7 +55,8 @@ def review_receipt(review: Any) -> str:
 
 
 def manifest(task: Any) -> Dict[str, Any]:
-    return {"task_id": task.task_id, "transaction_id": task.transaction_id, "baseline_hash": task.baseline_hash,
+    return {"task_id": task.task_id, "contract_hash": task.contract_hash,
+            "transaction_id": task.transaction_id, "baseline_hash": task.baseline_hash,
             "candidate_hash": task.candidate_hash, "snapshot_hash": task.snapshot_hash,
             "tool_permissions": list(task.tool_permissions), "build_evidence": task.build_evidence,
             "test_evidence": task.test_evidence,
@@ -70,7 +71,8 @@ def manifest_hash(task: Any) -> str:
 def manifest_problems(task: Any) -> List[str]:
     """Fail-closed completeness check before approval or promotion."""
     m = manifest(task)
-    probs = [f"missing {k}" for k in ("transaction_id", "baseline_hash", "candidate_hash", "snapshot_hash")
+    probs = [f"missing {k}" for k in ("contract_hash", "transaction_id", "baseline_hash", "candidate_hash",
+                                       "snapshot_hash")
              if not m[k]]
     for k in ("build_evidence", "test_evidence"):
         ev = m[k]

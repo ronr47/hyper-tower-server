@@ -36,7 +36,7 @@ def review(p: Any) -> None:
     for reviewer in ALL_AGENTS:
         if reviewer == AgentId(t.author):
             continue
-        obj = p.ask(reviewer, prompts.review_prompt(prompts.ROLE_FOCUS[reviewer.value], t.title, t.prompt,
+        obj = p.ask(reviewer, prompts.review_prompt(prompts.ROLE_FOCUS[reviewer.value], t.title, prompts.requirement(t),
                                                     diff, exec_evidence(p)))
         verdict, objections, ev = parse_review(None if "_malformed" in obj else obj)
         rec = ReviewRecord(t.task_id, t.baseline_hash, t.candidate_hash, reviewer, verdict, ev, objections)
@@ -55,7 +55,7 @@ def review(p: Any) -> None:
 def assess(p: Any) -> None:
     t = p.t
     verdicts = [f"{r.reviewer.value}={r.verdict.value}" for r in t.reviews if r.candidate_hash == t.candidate_hash]
-    obj = p.ask(AgentId.ASSESSOR, prompts.assess_prompt(t.title, t.prompt, p.plan, p.evidence.get("diff", ""),
+    obj = p.ask(AgentId.ASSESSOR, prompts.assess_prompt(t.title, prompts.requirement(t), p.plan, p.evidence.get("diff", ""),
                                                         verdicts, exec_evidence(p)))
     verdict, objections, _ = parse_review(None if "_malformed" in obj else obj)
     t.artifacts["assessment"] = {"verdict": verdict.value, "objections": objections,

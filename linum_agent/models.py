@@ -129,3 +129,5 @@ class TaskRecord:
     test_evidence: Dict[str, Any] = field(default_factory=dict)
     security_findings: List[str] = field(default_factory=list)
     candidate_manifest_hash: str = ""
+    intent: Dict[str, Any] = field(default_factory=dict)
+    contract_hash: str = ""

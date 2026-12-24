@@ -7,10 +7,8 @@ commands come only from operator configuration and run only inside `specsh --exe
 from __future__ import annotations
 
 import difflib
-import hashlib
 import re
-from dataclasses import dataclass
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Optional
 
 from .deps import inspect_dependencies
 from .ledger import scan_for_secrets
@@ -21,66 +19,10 @@ from .policy import (
     iter_repo_files,
     resolve_for_read,
 )
+from .toolschema import ToolResult, _digest, _fail, _ok, validate_args
 from .txn import Transaction, sha256_file
 
-SCHEMAS: Dict[str, Dict[str, Tuple[type, bool]]] = {
-    "list_files": {"path": (str, False)},
-    "read_file": {"path": (str, True)},
-    "search_source": {"needle": (str, True)},
-    "inspect_symbol": {"symbol": (str, True)},
-    "propose_patch": {"path": (str, True), "content": (str, True), "expected_sha256": (str, False)},
-    "apply_transaction_patch": {},
-    "inspect_diff": {},
-    "compile": {},
-    "run_tests": {},
-    "run_benchmark": {},
-    "inspect_dependencies": {"path": (str, False)},
-    "verify_snapshot": {},
-    "rollback_transaction": {},
-    "request_operator_approval": {"summary": (str, True)},
-}
 SEARCH_SUFFIXES = {".py", ".rs", ".c", ".h", ".toml", ".sh", ".md", ".go", ".ts"}
-
-
-@dataclass
-class ToolResult:
-    tool: str
-    ok: bool
-    exit_code: int
-    stdout: str
-    stderr: str
-    digest: str
-    blocked_reason: str = ""
-
-
-def _digest(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
-
-
-def _ok(tool: str, text: str) -> ToolResult:
-    return ToolResult(tool, True, 0, text, "", _digest(text))
-
-
-def _fail(tool: str, code: int, msg: str, reason: str) -> ToolResult:
-    return ToolResult(tool, False, code, "", msg, _digest(msg), reason)
-
-
-def validate_args(tool: str, args: Any) -> Optional[str]:
-    if tool not in SCHEMAS:
-        return f"unknown tool: {tool!r}"
-    if not isinstance(args, dict):
-        return "arguments must be an object"
-    schema = SCHEMAS[tool]
-    extra = set(args) - set(schema)
-    if extra:
-        return f"unexpected arguments: {sorted(extra)}"
-    for name, (typ, required) in schema.items():
-        if name not in args:
-            if required:
-                return f"missing required argument: {name}"
-        elif not isinstance(args[name], typ) or (typ is str and not args[name].strip()):
-            return f"argument {name} must be a non-empty {typ.__name__}"
-    return None
 
 
 class ToolDispatcher:

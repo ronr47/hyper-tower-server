@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 MAX_EXCERPT = 6000  # chars per file excerpt (~1.5k tokens; prompt eval measured ~25 tok/s)
 MAX_OUTPUT_TAIL = 1500
@@ -21,6 +21,13 @@ def tail(text: str, limit: int = MAX_OUTPUT_TAIL) -> str:
 def files_block(files: Dict[str, Optional[str]]) -> str:
     return "\n".join(data(rel, content if content is not None else "[file does not exist yet]")
                      for rel, content in sorted(files.items()))
+
+
+def requirement(task: Any) -> str:
+    """The operator requirement plus the compiled contract's acceptance criteria (operator-authored)."""
+    crit = (task.intent or {}).get("acceptance_criteria") or []
+    lines = "".join(f"\n  - {c}" for c in crit)
+    return f"{task.prompt}\nACCEPTANCE CRITERIA:{lines}" if lines else task.prompt
 
 
 def plan_prompt(title: str, prompt: str, scope: List[str], listing: str, files: Dict[str, Optional[str]]) -> str:

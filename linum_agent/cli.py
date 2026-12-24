@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Dict
 
 from .config import AgentBudget, RoleModel, Settings, default_state_dir
+from .intent import IntentValidationError
 from .ledger import AuditLedger
 from .models import AgentId
 
@@ -39,6 +40,33 @@ def load_settings(path: Path | None, repo: str | None) -> Settings:
     return s
 
 
+def _session(eng: Any, args: argparse.Namespace) -> int:
+    from .checkpoint import build_bundle, restore_bundle
+    from .session import SessionError, export_session, import_session
+    try:
+        if args.action == "export":
+            digest = export_session(build_bundle(eng, args.task or None), args.path)
+            eng.ledger.append("session_exported", {"path": str(args.path), "integrity_hash": digest})
+            print(f"SESSION_EXPORTED {args.path} integrity={digest}")
+            return 0
+        bundle = import_session(args.path)
+        if args.action == "migrate":
+            if not args.provider or not args.out:
+                print("migrate needs --provider and --out", file=sys.stderr)
+                return 2
+            digest = export_session(bundle.migrate_provider(args.provider), args.out)
+            print(f"SESSION_MIGRATED {args.out} provider={args.provider} integrity={digest}")
+            return 0
+        imported, skipped = restore_bundle(eng, bundle)
+        print(json.dumps({"integrity_hash": bundle.integrity_hash, "provider_hint": bundle.provider_hint,
+                          "imported": imported, "skipped": skipped,
+                          "pending_operations": list(bundle.pending_operations)}, indent=2))
+        return 0
+    except SessionError as exc:
+        print(f"SESSION_REJECTED: {exc}", file=sys.stderr)
+        return 2
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="linum-agent", description="LINUM SOVEREIGN AGENT")
     ap.add_argument("--config", type=Path)
@@ -48,7 +76,11 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("submit")
     p.add_argument("--title", required=True)
     p.add_argument("--prompt", required=True)
-    p.add_argument("--scope", required=True, help="comma-separated repo-relative file paths")
+    p.add_argument("--scope", default="", help="comma-separated repo-relative paths (default: inferred from "
+                                                 "paths named in --prompt that exist in the repo)")
+    p.add_argument("--criteria", action="append", default=[], help="acceptance criterion (repeatable)")
+    p.add_argument("--max-repairs", type=int)
+    p.add_argument("--max-tokens", type=int, help="cap every agent call (16..4096); default: role budgets")
     for name in ("run", "show"):
         sub.add_parser(name).add_argument("task_id")
     sub.add_parser("recover")
@@ -61,7 +93,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("task_id")
     p.add_argument("--operator", required=True)
     sub.add_parser("verify-ledger")
-    sub.add_parser("cockpit")
+    p = sub.add_parser("session", help="L14 portable session: export | import | migrate")
+    p.add_argument("action", choices=["export", "import", "migrate"])
+    p.add_argument("path", type=Path, help="bundle file (export: destination; import/migrate: source)")
+    p.add_argument("--task", action="append", default=[], help="export only these task ids (repeatable)")
+    p.add_argument("--provider", help="migrate: new provider hint, e.g. ollama:qwen3-8b@http://127.0.0.1:11434")
+    p.add_argument("--out", type=Path, help="migrate: destination bundle")
+    p = sub.add_parser("cockpit")
+    p.add_argument("--headless", action="store_true", help="print every F1-F8 pane as text and exit")
     args = ap.parse_args(argv)
 
     from .engine import SovereignEngine
@@ -81,8 +120,13 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(report, indent=2))
         return 0 if not failures and report["sandbox_ok"] else 3
     if args.cmd == "submit":
-        t = eng.create_task(args.title, args.prompt, [s.strip() for s in args.scope.split(",") if s.strip()])
-        print(t.task_id)
+        try:
+            t = eng.create_task(args.title, args.prompt, [s.strip() for s in args.scope.split(",") if s.strip()],
+                                args.criteria, args.max_repairs, args.max_tokens)
+        except IntentValidationError as exc:
+            print(f"INTENT_REJECTED: {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps({"task_id": t.task_id, "contract": t.intent}, indent=2))
         return 0
     if args.cmd == "run":
         t = eng.run(args.task_id)
@@ -107,11 +151,16 @@ def main(argv: list[str] | None = None) -> int:
         t = eng.reject(args.task_id, args.operator)
         print(f"{t.task_id} {t.state.value} rollback_verified={t.rollback_verified}")
         return 0 if t.rollback_verified else 6
+    if args.cmd == "session":
+        return _session(eng, args)
     if args.cmd == "verify-ledger":
         ok, n, err = AuditLedger.verify(eng.settings.ledger_path)
         print(f"LEDGER_VERIFY ok={ok} entries={n} err={err}")
         return 0 if ok else 1
-    from .cockpit import launch
+    from .cockpit import headless, launch
+    if args.headless:
+        print(headless(eng))
+        return 0
     launch(eng)
     return 0
 
