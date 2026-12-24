@@ -13,7 +13,7 @@ Commands that produced this evidence, run from the repository root:
 ```
 python3 -m unittest discover -s linum_agent/tests -t . -p 'test_unit*.py'      # Ran 23, OK
 LINUM_LIVE=1 SPECSH_BIN=<specsh with --exec> python3 -m unittest linum_agent.tests.test_live -v
-                                                                                # Ran 3, OK (skipped=1: BLOCKED sandbox)
+                                                                                # Ran 3, OK (255.845s; AppArmor userns loaded, specsh --exec installed)
 ```
 
 The fixture tests were checked by mutation. Making VETO non-blocking failed 3 tests. Making the scope check fail open failed 2 more.
@@ -61,7 +61,7 @@ The fixture tests were checked by mutation. Making VETO non-blocking failed 3 te
 | 16 | Unscoped patch | test_unscoped_patch_rejected | PASS |
 | 17 | Ledger tamper detection and secret redaction | test_chain_permissions_secrets_and_tamper_detection | PASS |
 | 18 | Cancel | test_cancel_marks_interrupted | PASS |
-| 19 | End-to-end live run with six agents, approval and commit | test_live_full_pipeline | BLOCKED (sandbox) |
+| 19 | End-to-end live run with six agents, approval and commit | test_live_full_pipeline | PASS (LIVE_VERIFIED) |
 
 ## Known limits
 
