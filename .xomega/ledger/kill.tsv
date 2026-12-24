@@ -1,1 +1,4 @@
 id	criterion	experiment	result
+K1	Malformed JSON never bypasses PreToolUse	echo invalid JSON into hook pre-tool	PASS permissionDecision==deny
+K3	Stop hook fails closed before SEALED	echo {} into hook stop at G3	PASS exit 2
+K2	Placeholder tokens rejected by ledger add	xo ledger add invariants with angle-bracket token	PASS exit 65
