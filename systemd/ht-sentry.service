@@ -1,0 +1,17 @@
+[Unit]
+Description=HTS Outbound Kernel Egress Anomaly Radar
+After=network.target
+
+[Service]
+Type=simple
+User=ron
+Environment=HOME=/home/ron
+ExecStart=/home/ron/.cargo/bin/ht-sentry
+Restart=always
+RestartSec=2
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/home/ron/.local/share
+
+[Install]
+WantedBy=multi-user.target
