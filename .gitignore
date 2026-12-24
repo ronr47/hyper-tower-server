@@ -70,3 +70,10 @@ data/
 *.db-shm
 systemd/*.rendered
 *.log
+.claude/shim_req.log
+.claude/shim_body.log
+!bin/
+!bin/claude-shim.py
+!systemd/
+!systemd/claudeshim.service
+!systemd/llama-qwen.service
