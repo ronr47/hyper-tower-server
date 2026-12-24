@@ -1,1 +1,10 @@
 {"data":{"id":"U1","ledger":"unknowns"},"hash":"52c37997bf165b960b90239a218fae68ca87c24dc3b6ad44248adb091e42da7c","kind":"ledger.add","prev":"0000000000000000000000000000000000000000000000000000000000000000","seq":0}
+{"data":{"from":"G0","to":"G1"},"hash":"0361754c067c8750be9855c12190d93e0bfbdaccab38c67d2b9a734682bd7dd2","kind":"gate.enter","prev":"52c37997bf165b960b90239a218fae68ca87c24dc3b6ad44248adb091e42da7c","seq":1}
+{"data":{"id":"B1","ledger":"budgets"},"hash":"89d4492cebf3dd86769f129280d83cf213c4e02e967dbbb07a9ce5e9f07701c5","kind":"ledger.add","prev":"0361754c067c8750be9855c12190d93e0bfbdaccab38c67d2b9a734682bd7dd2","seq":2}
+{"data":{"id":"I1","ledger":"invariants"},"hash":"c3697d9e0488268f0b83787f9d5bf34b20597c7c873a8ba2100a55adf9bf6b75","kind":"ledger.add","prev":"89d4492cebf3dd86769f129280d83cf213c4e02e967dbbb07a9ce5e9f07701c5","seq":3}
+{"data":{"id":"ADR-1","ledger":"adr"},"hash":"3168a573350c9280be7c90daadfa38282e8471b12f2005e0eb3acdc314227955","kind":"ledger.add","prev":"c3697d9e0488268f0b83787f9d5bf34b20597c7c873a8ba2100a55adf9bf6b75","seq":4}
+{"data":{"from":"G1","to":"G2"},"hash":"3148f61c1ba6e6f4f3918a6b6febe458b30f8e2de559db8cd0acb8b18fdcf0b7","kind":"gate.enter","prev":"3168a573350c9280be7c90daadfa38282e8471b12f2005e0eb3acdc314227955","seq":5}
+{"data":{"id":"ADR-1","ledger":"adr"},"hash":"dc4aaad50997a9c44ac6f95088888d14852e1fda8b7bb2ff0acdff0154f5053b","kind":"ledger.add","prev":"3148f61c1ba6e6f4f3918a6b6febe458b30f8e2de559db8cd0acb8b18fdcf0b7","seq":6}
+{"data":{"id":"I1","ledger":"invariants"},"hash":"047b06d310e7d47157b060fa36662113976b1f5cd21c115aadf4ff13ed3dfff4","kind":"ledger.add","prev":"dc4aaad50997a9c44ac6f95088888d14852e1fda8b7bb2ff0acdff0154f5053b","seq":7}
+{"data":{"id":"TB-1","ledger":"tb"},"hash":"9de7a5408273ba44ec61e667be954eecb0e2554cf7d14e0d529ca843abacf834","kind":"ledger.add","prev":"047b06d310e7d47157b060fa36662113976b1f5cd21c115aadf4ff13ed3dfff4","seq":8}
+{"data":{"id":"F1","ledger":"fmea"},"hash":"e585a70a5bfa1556bc719d59a3f41462bd831f79b15e678237086a0186947115","kind":"ledger.add","prev":"9de7a5408273ba44ec61e667be954eecb0e2554cf7d14e0d529ca843abacf834","seq":9}

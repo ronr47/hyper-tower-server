@@ -1,1 +1,2 @@
 id	failure	S	O	D	RPN	detect	mitigate	residual	signoff
+F1	Malformed hook JSON bypasses write gate	9	2	2	36	JSONDecodeError catch	fail-closed deny/exit 2	residual=0 on bad JSON	

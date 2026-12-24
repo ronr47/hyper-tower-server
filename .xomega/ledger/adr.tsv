@@ -1,1 +1,2 @@
 id	title	door	reversal	decision	alternatives	evidence	expires
+ADR-1	Xomega fail-closed hook enforcement	ONE-WAY	revert .xomega and .claude/settings.json	Block tool writes pre-G3 and block stop until SEALED	advisory warnings only	selftest.sh + replay chain	2027-06-30

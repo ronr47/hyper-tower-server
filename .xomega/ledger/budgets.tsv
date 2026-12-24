@@ -1,1 +1,2 @@
 id	metric	ceiling	enforcement
+B1	hot-path heap allocs	0	allocator assert

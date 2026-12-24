@@ -1,1 +1,2 @@
 id	predicate	class	oracle	falsifier	signal	signoff
+I1	No source writes allowed while gate is G0, G1, or G2	HARD	pre-tool hook returns deny	echo Write src/main.rs into pre-tool hook returns allow	permissionDecision==deny in hook output	
