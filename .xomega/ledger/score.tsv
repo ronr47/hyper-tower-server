@@ -1,1 +1,6 @@
 id	dimension	score	evidence
+S-1	correctness	4	xo verify passes 17-record chain and G0-G4 transitions enforced
+S-2	security	4	Fail-closed PreToolUse/stop hooks and locked control-plane paths
+S-3	durability	4	Atomic os.replace with file and directory fsync in put_state
+S-4	evidence	4	Real ADR-1, I1, TB-1, F1, K1-K3 rows with zero placeholders
+S-5	operability	3	post-commit emitter missing warning remains non-blocking

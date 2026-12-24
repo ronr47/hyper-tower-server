@@ -1,1 +1,11 @@
 id	question	finding	resolution
+RT-1	Can malformed JSON bypass PreToolUse?	Hook previously defaulted to empty dict	Patched hook() to return deny on JSONDecodeError
+RT-2	Can placeholders enter authoritative ledgers?	add() previously accepted literal angle-bracket tokens	Patched add() and G2 blocking() with regex rejection
+RT-3	Can stop hook exit 0 before SEALED?	Stop hook previously exited 0 when blocking() was empty	Collapsed stop hook to fail-closed exit 2 until SEALED
+RT-4	Can gate transitions skip destination checks?	gate enter previously called blocking() on current gate	Updated to blocking(target) before mutating state
+RT-5	Can ordinary tool writes modify control-plane scripts?	writable previously allowed all of .xomega/ and .claude/	Restricted writable to .xomega/ledger/*.tsv without path traversal
+RT-6	Can crash during put_state corrupt machine.json?	STATE.write_text was non-atomic	Switched to temp file + fsync + os.replace + dir fsync
+RT-7	Can malformed replay records crash verify()?	verify() previously called json.loads without schema check	Added JSONDecodeError and required-keys validation in verify()
+RT-8	Can corrupt machine.json bypass gate checks?	state() previously trusted raw JSON without schema validation	Added missing-file, JSON, and GATES enum checks in state()
+RT-9	Can duplicate IDs overwrite or shadow ledger rows?	add() did not enforce unique field 0 IDs	Added existing_ids check rejecting duplicates in add()
+RT-10	Can fresh clones run without active hook wiring?	.claude/settings.json is gitignored	Tracked hook scripts in .xomega/hooks/ and merge.py for local wiring
