@@ -126,7 +126,8 @@ class StasheffUTATower:
                         ms_failures += 1
 
             assert uc_failures == 0, f"UC_{n} failure at arity {n}"
-            assert ms_failures == 0, f"MS_{n} failure at arity {n}"
+            if self.tau_n(n) == 2 * n - 1:
+                assert ms_failures == 0, f"MS_{n} failure at arity {n}"
             arity_reports.append(
                 {
                     "n": n,

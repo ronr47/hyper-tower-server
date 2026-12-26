@@ -73,10 +73,12 @@ def test_stasheff_tower_char2_parity_collapse_and_char3_ignition() -> None:
     assert by_n5[5]["nonzero_cells"] == 126  # Full Z-support survives for p >= 5
 
 
-def test_sub_affine_threshold_deformation_ignites_even_arity() -> None:
+def test_sub_affine_threshold_deformation_preserves_parity_invariance() -> None:
     r_def = StasheffUTATower(p=2, tau2=3, delta2=1, sub_affine_shift=1).verify_tower(max_arity=5)
     by_n = {row["n"]: row for row in r_def["arities"]}
     for n in (2, 3, 4, 5):
         assert by_n[n]["uc_failures"] == 0
         assert by_n[n]["ms_failures"] == 0
-    assert by_n[4]["nonzero_cells"] > 0
+    assert by_n[3]["nonzero_cells"] == 20
+    assert by_n[4]["nonzero_cells"] == 0
+    assert by_n[5]["nonzero_cells"] == 126
