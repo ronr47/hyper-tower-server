@@ -14,14 +14,21 @@ from uta_lab import LaurentSeries, Result, Undefined, Vec2, enumerate_carrier
 class StasheffUTATower:
     """Computes arbitrary-n Stasheff coherence cells m_n and K_n obstructions over F_p((t))^2."""
 
-    def __init__(self, p: int = 2, tau2: int = 3, delta2: int = 1) -> None:
+    def __init__(
+        self, p: int = 2, tau2: int = 3, delta2: int = 1, sub_affine_shift: int = 0
+    ) -> None:
         self.p = p
         self.tau2 = tau2
         self.delta2 = delta2
+        self.sub_affine_shift = sub_affine_shift
         self._cache: Dict[Tuple[int, Tuple[Vec2, ...]], Result] = {}
 
     def tau_n(self, n: int) -> int:
-        return (n - 1) * self.tau2 - (n - 2) * self.delta2
+        base = (n - 1) * self.tau2 - (n - 2) * self.delta2
+        return base if n == 2 else base - self.sub_affine_shift
+
+    def delta_n(self, n: int) -> int:
+        return self.delta2 if n == 2 else max(0, self.delta2 - self.sub_affine_shift)
 
     def m2(self, a: Vec2, b: Vec2) -> Result:
         if a.norm() + b.norm() < self.tau2:
@@ -102,7 +109,7 @@ class StasheffUTATower:
                 fired += 1
                 if not val.is_zero():
                     nonzero_cells += 1
-                expected_norm = sum(x.norm() for x in tup) - self.tau_n(n) + self.delta2
+                expected_norm = sum(x.norm() for x in tup) - self.tau_n(n) + self.delta_n(n)
                 if val.norm() < expected_norm:
                     uc_failures += 1
                 scaled_tup = tuple(x.scale(lam) for x in tup)
@@ -142,7 +149,9 @@ def main() -> int:
     r2 = t2.verify_tower(max_arity=6)
     t3 = StasheffUTATower(p=3, tau2=3, delta2=1)
     r3 = t3.verify_tower(max_arity=5)
-    print(json.dumps({"char_2_tower": r2, "char_3_tower": r3}, indent=2))
+    t2_def = StasheffUTATower(p=2, tau2=3, delta2=1, sub_affine_shift=1)
+    r2_def = t2_def.verify_tower(max_arity=5)
+    print(json.dumps({"char_2_tower": r2, "char_3_tower": r3, "deformed_shift1_tower": r2_def}, indent=2))
     return 0
 
 
