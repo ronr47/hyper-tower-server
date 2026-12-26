@@ -1,6 +1,7 @@
 86d00ff532c17d75 20808 0770 bin/arena_pulse
 279f494f2bf78900 16104 0770 bin/arena_ring_probe
 f6cfaadb24e51eb7 1923 0770 bin/backfill_memory.py
+c9836de87b88fcc7 9416 0755 bin/claude-shim.py
 6a42a914453853c5 16896 0770 bin/core_fanout
 26e628bad15c5210 4341912 0770 bin/emit_msg_elf
 2a3efde08b2c9a5c 357088 0770 bin/host_fortress
