@@ -127,7 +127,7 @@ class StasheffUTATower:
             )
 
         payload: Dict[str, object] = {
-            "tower": "F2((t))^2_A_infinity_UTA",
+            "tower": f"F{self.p}((t))^2_A_infinity_UTA",
             "max_arity": max_arity,
             "arities": arity_reports,
         }

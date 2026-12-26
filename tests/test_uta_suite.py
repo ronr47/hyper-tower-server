@@ -63,3 +63,11 @@ def test_stasheff_tower_char2_parity_collapse_and_char3_ignition() -> None:
         assert by_n3[n]["basis_tuples_fired"] == (n + 1) * (2 ** n)
         assert by_n3[n]["uc_failures"] == 0
         assert by_n3[n]["ms_failures"] == 0
+    assert by_n3[3]["nonzero_cells"] == 20
+    assert by_n3[4]["nonzero_cells"] == 0
+    assert by_n3[5]["nonzero_cells"] == 108  # 126 - 18 quenched by +/-3 == 0 (mod 3)
+
+    r5 = StasheffUTATower(p=5, tau2=3, delta2=1).verify_tower(max_arity=5)
+    by_n5 = {row["n"]: row for row in r5["arities"]}
+    assert by_n5[4]["nonzero_cells"] == 0
+    assert by_n5[5]["nonzero_cells"] == 126  # Full Z-support survives for p >= 5
