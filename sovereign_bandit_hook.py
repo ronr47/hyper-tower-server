@@ -150,3 +150,22 @@ class SovereignRouterBridge:
             schema_valid=schema_valid,
             needs_tools=needs_tools,
         )
+
+# --- Module-level bridge helper for sovereign_api.py ---
+_DEFAULT_BRIDGE: Optional[SovereignRouterBridge] = None
+
+
+def select_arm(
+    prompt_chars: int,
+    has_code: bool = False,
+    needs_tools: bool = False,
+) -> Optional[str]:
+    global _DEFAULT_BRIDGE
+    if _DEFAULT_BRIDGE is None:
+        _DEFAULT_BRIDGE = SovereignRouterBridge()
+    arm, _, _ = _DEFAULT_BRIDGE.select_backend(
+        prompt_chars=prompt_chars,
+        has_code=has_code,
+        needs_tools=needs_tools,
+    )
+    return arm
