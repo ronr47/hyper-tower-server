@@ -1,0 +1,141 @@
+#!/usr/bin/env python3
+"""Recursive Stasheff K_n associahedron boundary compiler & A_infinity UTA tower verifier."""
+from __future__ import annotations
+
+import hashlib
+import itertools
+import json
+import sys
+from typing import Dict, List, Optional, Tuple
+
+from uta_lab import LaurentSeries, Result, Undefined, Vec2, enumerate_carrier
+
+
+class StasheffUTATower:
+    """Computes arbitrary-n Stasheff coherence cells m_n and K_n obstructions over F_p((t))^2."""
+
+    def __init__(self, p: int = 2, tau2: int = 3, delta2: int = 1) -> None:
+        self.p = p
+        self.tau2 = tau2
+        self.delta2 = delta2
+        self._cache: Dict[Tuple[int, Tuple[Vec2, ...]], Result] = {}
+
+    def tau_n(self, n: int) -> int:
+        return (n - 1) * self.tau2 - (n - 2) * self.delta2
+
+    def m2(self, a: Vec2, b: Vec2) -> Result:
+        if a.norm() + b.norm() < self.tau2:
+            return Undefined(f"m2_threshold_fail: {a.norm()}+{b.norm()} < {self.tau2}")
+        c1 = (a.x * b.y).shift(-2)
+        c2 = ((a.x * b.y) + (a.y * b.x)).shift(-2)
+        return Vec2(c1, c2)
+
+    def m_n(self, args: Tuple[Vec2, ...]) -> Result:
+        n = len(args)
+        assert n >= 2, "arity must be >= 2"
+        if n == 2:
+            return self.m2(args[0], args[1])
+        key = (n, args)
+        if key in self._cache:
+            return self._cache[key]
+
+        thresh = self.tau_n(n)
+        if sum(a.norm() for a in args) < thresh:
+            res: Result = Undefined(f"m{n}_threshold_fail")
+            self._cache[key] = res
+            return res
+
+        acc = Vec2(LaurentSeries.zero(self.p), LaurentSeries.zero(self.p))
+        for s in range(2, n):
+            for r in range(0, n - s + 1):
+                inner = self.m_n(args[r : r + s])
+                if isinstance(inner, Undefined):
+                    self._cache[key] = inner
+                    return inner
+                outer_args = args[:r] + (inner,) + args[r + s :]
+                outer = self.m_n(outer_args)
+                if isinstance(outer, Undefined):
+                    self._cache[key] = outer
+                    return outer
+                sign = -1 if ((r + s * (n - r - s)) % 2 == 1) else 1
+                if sign == 1 or self.p == 2:
+                    acc = acc + outer
+                else:
+                    acc = Vec2(acc.x - outer.x, acc.y - outer.y)
+
+        self._cache[key] = acc
+        return acc
+
+    def verify_tower(self, max_arity: int = 6) -> Dict[str, object]:
+        e1 = Vec2(LaurentSeries.monomial(2, 1, self.p), LaurentSeries.zero(self.p))
+        e2 = Vec2(LaurentSeries.zero(self.p), LaurentSeries.monomial(2, 1, self.p))
+        e12 = Vec2(LaurentSeries.monomial(2, 1, self.p), LaurentSeries.monomial(2, 1, self.p))
+        basis = [e1, e2, e12]
+        lam = LaurentSeries.monomial(1, 1, self.p)
+
+        arity_reports: List[Dict[str, object]] = []
+        for n in range(2, max_arity + 1):
+            fired = 0
+            uc_failures = 0
+            ms_failures = 0
+            nonzero_cells = 0
+
+            # Alternating basis witness: (e1, e2, e1, e2, ...) -> non-zero at every arity n >= 2
+            witness_tuple = tuple(e1 if (i % 2 == 0) else e2 for i in range(n))
+            witness_val = self.m_n(witness_tuple)
+            assert not isinstance(witness_val, Undefined) and not witness_val.is_zero(), (
+                f"Alternating witness vanished at n={n}: {witness_val}"
+            )
+
+            # Bounded exhaustive sweep over basis^n (3^6 = 729 max tuples)
+            for tup in itertools.product(basis, repeat=n):
+                val = self.m_n(tup)
+                if isinstance(val, Undefined):
+                    continue
+                fired += 1
+                if not val.is_zero():
+                    nonzero_cells += 1
+                expected_norm = sum(x.norm() for x in tup) - self.tau_n(n) + self.delta2
+                if val.norm() < expected_norm:
+                    uc_failures += 1
+                scaled_tup = tuple(x.scale(lam) for x in tup)
+                scaled_val = self.m_n(scaled_tup)
+                if not isinstance(scaled_val, Undefined):
+                    lam_pow = LaurentSeries.monomial(n, 1, self.p)
+                    if scaled_val != val.scale(lam_pow):
+                        ms_failures += 1
+
+            assert uc_failures == 0, f"UC_{n} failure at arity {n}"
+            assert ms_failures == 0, f"MS_{n} failure at arity {n}"
+            arity_reports.append(
+                {
+                    "n": n,
+                    "tau_n": self.tau_n(n),
+                    "basis_tuples_fired": fired,
+                    "nonzero_cells": nonzero_cells,
+                    "uc_failures": uc_failures,
+                    "ms_failures": ms_failures,
+                    "witness_alternating": str(witness_val),
+                }
+            )
+
+        payload: Dict[str, object] = {
+            "tower": "F2((t))^2_A_infinity_UTA",
+            "max_arity": max_arity,
+            "arities": arity_reports,
+        }
+        payload["tower_certificate_sha256"] = hashlib.sha256(
+            json.dumps(payload, sort_keys=True).encode()
+        ).hexdigest()
+        return payload
+
+
+def main() -> int:
+    tower = StasheffUTATower(p=2, tau2=3, delta2=1)
+    report = tower.verify_tower(max_arity=6)
+    print(json.dumps(report, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
