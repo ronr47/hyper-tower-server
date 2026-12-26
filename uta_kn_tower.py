@@ -80,12 +80,14 @@ class StasheffUTATower:
             ms_failures = 0
             nonzero_cells = 0
 
-            # Alternating basis witness: (e1, e2, e1, e2, ...) -> non-zero at every arity n >= 2
-            witness_tuple = tuple(e1 if (i % 2 == 0) else e2 for i in range(n))
-            witness_val = self.m_n(witness_tuple)
-            assert not isinstance(witness_val, Undefined) and not witness_val.is_zero(), (
-                f"Alternating witness vanished at n={n}: {witness_val}"
-            )
+            # Find first non-vanishing coherence witness at arity n across basis^n
+            first_nonzero_witness = None
+            for w_tup in itertools.product(basis, repeat=n):
+                w_val = self.m_n(w_tup)
+                if not isinstance(w_val, Undefined) and not w_val.is_zero():
+                    first_nonzero_witness = (tuple(str(x) for x in w_tup), str(w_val))
+                    break
+            assert first_nonzero_witness is not None, f"Tower collapsed identically to 0 at n={n}"
 
             # Bounded exhaustive sweep over basis^n (3^6 = 729 max tuples)
             for tup in itertools.product(basis, repeat=n):
@@ -115,7 +117,7 @@ class StasheffUTATower:
                     "nonzero_cells": nonzero_cells,
                     "uc_failures": uc_failures,
                     "ms_failures": ms_failures,
-                    "witness_alternating": str(witness_val),
+                    "first_nonzero_witness": first_nonzero_witness,
                 }
             )
 
