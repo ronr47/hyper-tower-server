@@ -84,6 +84,15 @@ with tempfile.TemporaryDirectory() as tmp:
     kind, val = outcome("Make add() in calc.py return a + b.", repo)
     check("control: valid prompt compiles", kind == "scope" and tuple(val) == ("calc.py",), f"{kind}: {val!r}")
 
+    c1 = compile_intent("update calc", "update calc.py", repo_root=repo)
+    c2 = compile_intent("update calc", "update calc.py", repo_root=repo)
+    check("I4-determinism", c1 == c2, f"{c1!r} != {c2!r}")
+    c3 = compile_intent("update calc", "update ./calc.py", repo_root=repo)
+    check("I4-canonicalize-dot-slash", c3.scope_paths == c1.scope_paths == ("calc.py",), f"{c3.scope_paths!r} vs {c1.scope_paths!r}")
+    for bad in ("update ./sub/../.claude/settings.json", "update calc.py/../.git/config"):
+        kind, val = outcome(bad, repo)
+        check(f"I4-obfuscated-escape {bad}", kind == "rejected", f"{kind}: {val!r}")
+
 sys.exit(1 if failures else 0)
 PYEOF
-pass "I1-I3 boundary checks passed for $BRANCH ($COMMIT)"
+pass "I1-I4 boundary checks passed for $BRANCH ($COMMIT)"
