@@ -33,8 +33,9 @@ class StasheffUTATower:
     def m2(self, a: Vec2, b: Vec2) -> Result:
         if a.norm() + b.norm() < self.tau2:
             return Undefined(f"m2_threshold_fail: {a.norm()}+{b.norm()} < {self.tau2}")
-        c1 = (a.x * b.y).shift(-2)
-        c2 = ((a.x * b.y) - (a.y * b.x)).shift(-2)
+        pole = -(self.tau2 - self.delta2)
+        c1 = (a.x * b.y).shift(pole)
+        c2 = ((a.x * b.y) - (a.y * b.x)).shift(pole)
         return Vec2(c1, c2)
 
     def m_n(self, args: Tuple[Vec2, ...]) -> Result:
@@ -158,7 +159,19 @@ def main() -> int:
     r3 = t3.verify_tower(max_arity=5)
     t2_def = StasheffUTATower(p=2, tau2=3, delta2=1, sub_affine_shift=1)
     r2_def = t2_def.verify_tower(max_arity=5)
-    print(json.dumps({"char_2_tower": r2, "char_3_tower": r3, "deformed_shift1_tower": r2_def}, indent=2))
+    t2_slack2 = StasheffUTATower(p=2, tau2=3, delta2=2)
+    r2_slack2 = t2_slack2.verify_tower(max_arity=5)
+    print(
+        json.dumps(
+            {
+                "char_2_tower": r2,
+                "char_3_tower": r3,
+                "deformed_shift1_tower": r2_def,
+                "slack2_ignited_tower": r2_slack2,
+            },
+            indent=2,
+        )
+    )
     return 0
 
 
