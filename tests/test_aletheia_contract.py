@@ -18,7 +18,11 @@ class TestAletheiaContract(unittest.TestCase):
     def test_rust_writer_header_round_trip(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = os.path.join(tmp, "ring_test")
-            written = mrf.write_fixture(path=path, count=16, seed=0x42)
+            import os
+        _so = os.path.expanduser("~/src/linum/hyper-tower-server/aletheia-ring/target/release/libaletheia_ring.so")
+        if not os.path.isfile(_so):
+            self.skipTest(f"libaletheia_ring.so not built: {_so}")
+        written = mrf.write_fixture(path=path, count=16, seed=0x42)
             self.assertEqual(written, 16)
             self.assertEqual(os.path.getsize(path), SHM_BYTES)
             with open(path, "rb") as f:

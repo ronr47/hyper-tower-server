@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
-import pytest
 from uta_cat_lab import classify_associator_locus
 from uta_kn_tower import StasheffUTATower
 from uta_lab import (
