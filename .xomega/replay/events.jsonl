@@ -33,3 +33,6 @@
 {"data":{"from":"G4","to":"G5"},"hash":"916782a91488297f12e3e609cdb724e6a1265ef5bcd24f01e1771a503ffb6457","kind":"gate.enter","prev":"d0a2dbae81a07beb898e3c3950ef9d96825854fdfd20e7ba01042d19ad803452","seq":32}
 {"data":{"from":"G5","to":"SEALED"},"hash":"9319814fae18002c4fc6e573ddfb1f93d725ba3b66e11e14ae40deea46f32785","kind":"gate.enter","prev":"916782a91488297f12e3e609cdb724e6a1265ef5bcd24f01e1771a503ffb6457","seq":33}
 {"data":{"files":25},"hash":"4264698205b3273505fcc1ead849ceb4e64fe165775f36d28e6a6fc62ca637b9","kind":"seal","prev":"9319814fae18002c4fc6e573ddfb1f93d725ba3b66e11e14ae40deea46f32785","seq":34}
+{"data":{"gate":"SEALED","path":"","tool":"Bash"},"hash":"f1e481089cd9977ab4fa6acfb92601239a6b479cd0e2b4f2c2611b2ae2bff020","kind":"tool","prev":"4264698205b3273505fcc1ead849ceb4e64fe165775f36d28e6a6fc62ca637b9","seq":35}
+{"data":{"files":25},"hash":"45e84f8d05a3aef9f38b8f54754ca074507b1746719dfeace4e9f03642ffd866","kind":"seal","prev":"f1e481089cd9977ab4fa6acfb92601239a6b479cd0e2b4f2c2611b2ae2bff020","seq":36}
+{"data":{"files":25},"hash":"dfb0275a6f30fd6c6e8238b5d9f39913308b92a7add4df4408ac40c2f35afe39","kind":"seal","prev":"45e84f8d05a3aef9f38b8f54754ca074507b1746719dfeace4e9f03642ffd866","seq":37}

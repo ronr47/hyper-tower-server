@@ -1,5 +1,5 @@
 43b448de3bfd2cdd93ae5a250a54bf6b9f15aeccdcc7eb605588b7d360e70def  .xomega/backup/CLAUDE.md
-b1a0551d43d705ce7fa59d45ad988c97114ff95c3bedcbb1b7912bf12a5719cf  .xomega/backup/settings.json
+10eab969f3cbe6a6d8a92317982665ec7cb6b1cbc5f1846808c206b3c8240c9d  .xomega/backup/settings.json
 cbe902a4a66955136156a2a1f4dd59bde7314bb095a5d137cb6bf6a5a37dd9e1  .xomega/bin/__pycache__/xocpython-314.pyc
 233430dc47eb214f89a514a273aadec5c6066582f4aca577f41243b721219b54  .xomega/bin/xo
 42c79c52da4ea96fd20afe4002efe540424935ced6f18573fc84ec354da69403  .xomega/contract/xomega.md
@@ -22,4 +22,4 @@ a90f62400cc1ab3621a278458ccf861c8a72672863adffa2dbbbcf1a25d391f6  .xomega/ledger
 eaf9c26ef71c4d6e0b81029030fdf213e53be055c125d689e31cebd488b137b6  .xomega/state/machine.json
 b23dc4d01fbabf0c78c5c8031c97fdf3dd546b1ed1077129b5a387c0cc4a11bb  .xomega/state/merge.py
 752efc0c7c49971a2ac9b948de5218ca4b26e1e66e7baf13841fb5171a590cbc  .xomega/tests/selftest.sh
-9f8a254a12724179eb5900eeb056bd6e6c0062a6b47d1c55d730a42051469ed3  CLAUDE.md
+44b61660f98aece10676d311227c5e2910327d91a4b6c75ee731df6d6f6604ef  CLAUDE.md
