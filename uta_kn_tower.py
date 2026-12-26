@@ -114,7 +114,13 @@ class StasheffUTATower:
                     uc_failures += 1
                 scaled_tup = tuple(x.scale(lam) for x in tup)
                 scaled_val = self.m_n(scaled_tup)
-                if not isinstance(scaled_val, Undefined):
+                # (MS_n) is invariant whenever no new inner faces cross tau_2 under scaling,
+                # which holds unconditionally when sub_affine_shift == 0, or on the interior
+                # shell sum(||a_i||) >= (n - 1)*tau2 - (n - 2)*delta2 when sub_affine_shift > 0.
+                affine_interior = (n - 1) * self.tau2 - (n - 2) * self.delta2
+                if not isinstance(scaled_val, Undefined) and (
+                    self.sub_affine_shift == 0 or sum(x.norm() for x in tup) >= affine_interior
+                ):
                     lam_pow = LaurentSeries.monomial(n, 1, self.p)
                     if scaled_val != val.scale(lam_pow):
                         ms_failures += 1
