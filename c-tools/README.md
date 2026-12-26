@@ -1,15 +1,15 @@
-# C11 Systems Programming Utilities
+# SCG C11 Systems Utilities
 
-Minimal, strict C11 (`-std=c11 -Wall -Wextra -Wpedantic -O2`) reference programs:
+Compiled with `gcc -std=c11 -Wall -Wextra -Wpedantic -O2 -D_POSIX_C_SOURCE=200809L -D_GNU_SOURCE`:
 
-- `process/proc_control.c` — `fork`, `execve`, `wait`
-- `files/file_mgmt.c` — `open`, `read`, `write`, `close`
-- `devices/dev_mgmt.c` — `ioctl` (`TIOCGWINSZ`)
-- `ipc/info_maint.c` — `getpid`, `getppid`, `gettimeofday`
-- `ipc/ipc_pipe.c` — `pipe` + `fork`
-- `syscalls/direct_syscall.c` — inline assembly `openat` + `close` (x86-64 / ARM64)
+- `process/proc_demo.c` (`build/proc_demo`): Demonstrates `fork`, `execve`, and `waitpid`.
+- `files/file_demo.c` (`build/file_demo`): Demonstrates `mkstemp`, `write`, `lseek`, `read`, `close`, and `unlink`.
+- `devices/dev_demo.c` (`build/dev_demo`): Demonstrates `open` on `/dev/null`, `ioctl`, and `close`.
+- `ipc/pipe_demo.c` (`build/pipe_demo`): Demonstrates `pipe`, `fork`, `read`/`write`, and `waitpid`.
+- `syscalls/syscall_demo.c` (`build/syscall_demo`): Demonstrates architecture check, `getpid`, `getppid`, `gettimeofday`, and `syscall(SYS_gettid)`.
 
-Build & run smoke tests:
+Build & test:
+
 ```bash
-make all
-make test
+make -C c-tools test
+make -C c-tools clean

@@ -1,49 +1,52 @@
-CC       := gcc
-CFLAGS   := -std=c11 -Wall -Wextra -Wpedantic -O2 -D_POSIX_C_SOURCE=200809L
+CC       ?= gcc
+CFLAGS   := -std=c11 -Wall -Wextra -Wpedantic -O2 -D_POSIX_C_SOURCE=200809L -D_GNU_SOURCE
 BUILD    := build
 
 SRCS := \
-	process/proc_control.c \
-	files/file_mgmt.c \
-	devices/dev_mgmt.c \
-	ipc/info_maint.c \
-	ipc/ipc_pipe.c \
-	syscalls/direct_syscall.c
+	process/proc_demo.c \
+	files/file_demo.c \
+	devices/dev_demo.c \
+	ipc/pipe_demo.c \
+	syscalls/syscall_demo.c
 
 BINS := $(patsubst %.c,$(BUILD)/%,$(notdir $(SRCS)))
 
-.PHONY: all clean test
+.PHONY: all clean test check-srcs
 
-all: $(BINS)
+all: check-srcs $(BINS)
+
+check-srcs:
+	@for s in $(SRCS); do \
+		if [ ! -f "$$s" ]; then \
+			echo "missing source: c-tools/$$s" >&2; \
+			exit 1; \
+		fi; \
+	done
 
 $(BUILD):
 	mkdir -p $(BUILD)
 
-$(BUILD)/proc_control: process/proc_control.c | $(BUILD)
+$(BUILD)/proc_demo: process/proc_demo.c | $(BUILD)
 	$(CC) $(CFLAGS) $< -o $@
 
-$(BUILD)/file_mgmt: files/file_mgmt.c | $(BUILD)
+$(BUILD)/file_demo: files/file_demo.c | $(BUILD)
 	$(CC) $(CFLAGS) $< -o $@
 
-$(BUILD)/dev_mgmt: devices/dev_mgmt.c | $(BUILD)
+$(BUILD)/dev_demo: devices/dev_demo.c | $(BUILD)
 	$(CC) $(CFLAGS) $< -o $@
 
-$(BUILD)/info_maint: ipc/info_maint.c | $(BUILD)
+$(BUILD)/pipe_demo: ipc/pipe_demo.c | $(BUILD)
 	$(CC) $(CFLAGS) $< -o $@
 
-$(BUILD)/ipc_pipe: ipc/ipc_pipe.c | $(BUILD)
-	$(CC) $(CFLAGS) $< -o $@
-
-$(BUILD)/direct_syscall: syscalls/direct_syscall.c | $(BUILD)
+$(BUILD)/syscall_demo: syscalls/syscall_demo.c | $(BUILD)
 	$(CC) $(CFLAGS) $< -o $@
 
 test: all
-	@echo "=== Running C11 smoke tests ==="
-	./$(BUILD)/file_mgmt
-	./$(BUILD)/info_maint
-	./$(BUILD)/ipc_pipe
-	./$(BUILD)/direct_syscall
-	@echo "=== All smoke tests passed ==="
+	@set -e; \
+	for b in $(BINS); do \
+		echo "=== Running $$b ==="; \
+		"./$$b"; \
+	done
 
 clean:
-	rm -rf $(BUILD)
+	rm -rf $(BUILD) process/proc_demo files/file_demo devices/dev_demo ipc/pipe_demo syscalls/syscall_demo

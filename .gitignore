@@ -77,3 +77,5 @@ systemd/*.rendered
 !systemd/
 !systemd/claudeshim.service
 !systemd/llama-qwen.service
+
+c-tools/build/
