@@ -79,3 +79,8 @@ systemd/*.rendered
 !systemd/llama-qwen.service
 
 c-tools/build/
+
+# tools/superpc compiled binaries
+tools/superpc/silicon_hud
+tools/superpc/arena_bench
+tools/superpc/shm_ring_xray
