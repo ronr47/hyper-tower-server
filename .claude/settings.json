@@ -1,23 +1,93 @@
 {
   "hooks": {
-    "PreToolUse": [
+    "PostToolUse": [
       {
-        "matcher": "Edit|Write|MultiEdit",
         "hooks": [
           {
-            "type": "command",
-            "command": "/home/ron/src/linum/hyper-tower-server/.claude/hooks/pre_edit_shadow.sh"
+            "command": "/home/ron/src/linum/hyper-tower-server/.claude/hooks/post_edit_clippy.sh",
+            "type": "command"
+          }
+        ],
+        "matcher": "Edit|Write|MultiEdit"
+      },
+      {
+        "hooks": [
+          {
+            "command": "python3 .xomega/hooks/post_tool.py",
+            "type": "command"
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "command": "python3 .xomega/hooks/post_tool.py",
+            "type": "command"
           }
         ]
       }
     ],
-    "PostToolUse": [
+    "PreToolUse": [
       {
-        "matcher": "Edit|Write|MultiEdit",
         "hooks": [
           {
-            "type": "command",
-            "command": "/home/ron/src/linum/hyper-tower-server/.claude/hooks/post_edit_clippy.sh"
+            "command": "/home/ron/src/linum/hyper-tower-server/.claude/hooks/pre_edit_shadow.sh",
+            "type": "command"
+          }
+        ],
+        "matcher": "Edit|Write|MultiEdit"
+      },
+      {
+        "hooks": [
+          {
+            "command": "python3 .xomega/hooks/pre_tool.py",
+            "type": "command"
+          }
+        ],
+        "matcher": "Write|Edit|MultiEdit|NotebookEdit"
+      },
+      {
+        "hooks": [
+          {
+            "command": "python3 .xomega/hooks/pre_tool.py",
+            "type": "command"
+          }
+        ],
+        "matcher": "Write|Edit|MultiEdit|NotebookEdit"
+      }
+    ],
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "command": "python3 .xomega/hooks/session_start.py",
+            "type": "command"
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "command": "python3 .xomega/hooks/session_start.py",
+            "type": "command"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "command": "python3 .xomega/hooks/stop.py",
+            "type": "command"
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "command": "python3 .xomega/hooks/stop.py",
+            "type": "command"
           }
         ]
       }

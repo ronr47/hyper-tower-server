@@ -1,0 +1,27 @@
+[
+  {
+    "n": 1,
+    "elapsed_ms": 0.0144,
+    "nf": "ResSeq(left=ResAtom(name='a'), right=ResLoop(step_index=1, body=ResAtom(name='b')))"
+  },
+  {
+    "n": 2,
+    "elapsed_ms": 0.012,
+    "nf": "ResSeq(left=ResSeq(left=ResAtom(name='a'), right=ResLoop(step_index=1, body=ResAtom(name='b'))), right=ResLoop(step_index=2, body=ResAtom(name='b')))"
+  },
+  {
+    "n": 3,
+    "elapsed_ms": 0.0127,
+    "nf": "ResAtom(name='_BOT_')"
+  },
+  {
+    "n": 4,
+    "elapsed_ms": 0.0114,
+    "nf": "ResAtom(name='_BOT_')"
+  },
+  {
+    "n": 5,
+    "elapsed_ms": 0.0115,
+    "nf": "ResAtom(name='_BOT_')"
+  }
+]

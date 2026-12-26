@@ -216,7 +216,7 @@ fn walk_scrub(dir: &Path, sigs: &[(&str, Vec<u8>)], hits: &mut usize) {
     for entry in entries.flatten() {
         let path = entry.path();
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
-        if name == ".git" || name == "target" || name == ".bastion.seal" || name == "configuration_keys" || name == "bin" {
+        if name == ".git" || name == "target" || name == "__pycache__" || name == ".bastion.seal" || name == "configuration_keys" || name == "bin" {
             continue;
         }
         let Ok(meta) = fs::symlink_metadata(&path) else { continue };
@@ -230,6 +230,13 @@ fn walk_scrub(dir: &Path, sigs: &[(&str, Vec<u8>)], hits: &mut usize) {
             }
             walk_scrub(&path, sigs, hits);
         } else if meta.is_file() && meta.len() > 0 && meta.len() <= 16 * 1024 * 1024 {
+            if path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("iso"))
+            {
+                continue;
+            }
             if let Ok(bytes) = fs::read(&path) {
                 for (label, pat) in sigs {
                     if bytes.windows(pat.len()).any(|w| w == pat.as_slice()) {

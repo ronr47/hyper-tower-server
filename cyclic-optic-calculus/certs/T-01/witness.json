@@ -1,0 +1,10 @@
+{
+  "theorem": "T-01",
+  "horizon": 2,
+  "input_term": {
+    "kind": "seq",
+    "left": {"kind": "loop", "step_index": 3, "body": {"kind": "atom", "name": "a"}},
+    "right": {"kind": "atom", "name": "e"}
+  },
+  "expected_normal_form": "_BOT_"
+}

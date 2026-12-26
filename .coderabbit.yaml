@@ -1,0 +1,37 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: "en-US"
+early_access: false
+reviews:
+  profile: "assertive"
+  request_changes_workflow: false
+  high_level_summary: true
+  poem: false
+  review_status: true
+  collapse_walkthrough: false
+  auto_review:
+    enabled: true
+    drafts: false
+  path_filters:
+    - "!**/*.iso"
+    - "!**/target/**"
+    - "!**/.venv-pqc/**"
+    - "!**/.claude/worktrees/**"
+    - "!**/.pytest_cache/**"
+    - "!**/__pycache__/**"
+  path_instructions:
+    - path: "tools/qai-engine-core/**"
+      instructions: >-
+        Enforce strict no_std, zero-heap, panic-free Rust. Reject any unwrap/expect/panic,
+        unchecked indexing/slicing, unchecked integer arithmetic, undocumented unsafe blocks,
+        or runtime dependencies in core/Cargo.toml. Verify constant-time tag comparison and
+        epoch/key_id binding in auth code.
+    - path: "ht-agent/**"
+      instructions: >-
+        Check provider failover, WAL archive safety, unified diff context validation,
+        JSON parser edge cases (non-finite floats, surrogates), and QEC router policy bounds.
+    - path: "cyclic-optic-calculus/**"
+      instructions: >-
+        Verify non-associative magma rules (do not assume associativity), horizon K truncation
+        to _BOT_, exact rational arithmetic, and dual invariant agreement.
+chat:
+  auto_reply: true

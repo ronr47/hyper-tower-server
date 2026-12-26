@@ -172,9 +172,9 @@ pub fn sha256_hex(data: &[u8]) -> String {
     msg.extend_from_slice(&bit_len.to_be_bytes());
 
     let mut h = H_INIT;
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
-        for (i, word) in chunk.chunks_exact(4).enumerate() {
+        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
             w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
         }
         for i in 16..64 {
@@ -304,10 +304,6 @@ pub fn compute_pe_checksum(buf: &[u8], checksum_offset: usize) -> Result<u32, &'
     while i + 1 < buf.len() {
         let word = if i == checksum_offset {
             0u32
-        } else if i + 2 == checksum_offset {
-            u16::from_le_bytes([buf[i], buf[i + 1]]) as u32
-        } else if i == checksum_offset + 2 {
-            u16::from_le_bytes([buf[i], buf[i + 1]]) as u32
         } else {
             u16::from_le_bytes([buf[i], buf[i + 1]]) as u32
         };
@@ -418,7 +414,7 @@ pub fn build_polyglot_hdr_image(
     if code.is_empty() {
         return Err("Code payload must not be empty");
     }
-    if base_vaddr % PAGE_SIZE != 0 {
+    if !base_vaddr.is_multiple_of(PAGE_SIZE) {
         return Err("Base virtual address must be 0x1000-aligned");
     }
 

@@ -1,0 +1,10 @@
+[package]
+name = "aletheia-ring"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[lib]
+name = "aletheia_ring"
+crate-type = ["rlib", "cdylib"]

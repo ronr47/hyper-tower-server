@@ -1,0 +1,12 @@
+currency: "PGK"
+timezone: "Pacific/Port_Moresby"
+ledger_path: "data/payment_events.jsonl"
+providers:
+  kina_bank:
+    enabled: false
+    webhook_signature_required: true
+    api_base_url: null  # Set from official merchant onboarding docs
+  bsp:
+    enabled: false
+    webhook_signature_required: true
+    api_base_url: null  # Set from official merchant onboarding docs

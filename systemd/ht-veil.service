@@ -1,0 +1,19 @@
+[Unit]
+Description=HTS Dark-Cloak Single-Packet Authorization Firewall
+Before=network-pre.target
+Wants=network-pre.target
+
+[Service]
+Type=simple
+Environment=HOME=/home/ron
+ExecStart=/usr/local/bin/ht-veil guard
+Restart=always
+RestartSec=1
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_DAC_READ_SEARCH
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+RuntimeDirectory=ht-veil
+
+[Install]
+WantedBy=multi-user.target

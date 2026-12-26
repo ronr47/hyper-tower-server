@@ -1,0 +1,18 @@
+[Unit]
+Description=Anthropic to OpenAI shim for local llama.cpp
+After=network.target
+
+[Service]
+Type=simple
+Restart=always
+RestartSec=2
+Environment=UPSTREAM=http://127.0.0.1:18080/v1/chat/completions
+Environment=UP_MODEL=qwen3-8b
+Environment=ADVERTISE_MODELS=qwen3-8b,claude-sonnet-4-5,claude-sonnet-5-6
+Environment=REQLOG=/home/ron/src/linum/hyper-tower-server/.claude/shim_req.log
+Environment=BODYLOG=/home/ron/src/linum/hyper-tower-server/.claude/shim_body.log
+ExecStart=/usr/bin/python3 /home/ron/src/linum/hyper-tower-server/bin/claude-shim.py
+ExecStartPost=/bin/sh -c 'for i in $(seq 1 40); do curl -sf -o /dev/null http://127.0.0.1:8787/v1/models && exit 0; sleep 0.25; done; exit 1'
+
+[Install]
+WantedBy=default.target

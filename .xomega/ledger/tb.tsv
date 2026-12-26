@@ -1,0 +1,2 @@
+id	from	to	data	validation	authnz	failure
+TB-1	claude-code-stdin	xomega-hook	JSON tool payload	json.loads + schema check	local uid execution	fail-closed exit 2 or deny

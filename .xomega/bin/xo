@@ -1,0 +1,367 @@
+#!/usr/bin/env python3
+"""xomega control plane. Append-only, hash-chained, no wall-clock in hashes."""
+import hashlib, json, pathlib, sys
+import os
+import re
+
+BASE = pathlib.Path(__file__).resolve().parents[1]
+STATE, LEDGER, REPLAY = BASE/"state"/"machine.json", BASE/"ledger", BASE/"replay"/"events.jsonl"
+MANIFEST = BASE/"state"/"manifest.sha256"
+GATES = ["G0", "G1", "G2", "G3", "G4", "G5", "SEALED"]
+HEADERS = {
+    "unknowns":   ["id", "unknown", "class", "blocks", "resolution"],
+    "budgets":    ["id", "metric", "ceiling", "enforcement"],
+    "invariants": ["id", "predicate", "class", "oracle", "falsifier", "signal", "signoff"],
+    "claims":     ["id", "claim", "class", "citation"],
+    "adr":        ["id", "title", "door", "reversal", "decision", "alternatives", "evidence", "expires"],
+    "tb":         ["id", "from", "to", "data", "validation", "authnz", "failure"],
+    "fmea":       ["id", "failure", "S", "O", "D", "RPN", "detect", "mitigate", "residual", "signoff"],
+    "kill":       ["id", "criterion", "experiment", "result"],
+    "redteam":    ["id", "question", "finding", "resolution"],
+    "unmeasured": ["id", "what", "why"],
+    "score":      ["id", "dimension", "score", "evidence"],
+    "open":       ["id", "dimension", "item"],
+}
+
+def canon(o):
+    return json.dumps(o, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+def state():
+    if not STATE.exists():
+        die(f"missing state file: {STATE}")
+    try:
+        s = json.loads(STATE.read_text())
+    except json.JSONDecodeError as exc:
+        die(f"corrupt state JSON: {exc}")
+    if not isinstance(s, dict) or s.get("gate") not in GATES:
+        die(f"invalid state schema: gate={s.get('gate') if isinstance(s, dict) else type(s).__name__}")
+    return s
+
+def _fsync_dir(d):
+    fd = os.open(str(d), os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+def put_state(s):
+    if not isinstance(s, dict) or "gate" not in s:
+        die("put_state: invalid state schema")
+    tmp = STATE.parent / f".{STATE.name}.tmp.{os.getpid()}"
+    data = (canon(s) + "\n").encode("utf-8")
+    with open(tmp, "wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, STATE)
+    _fsync_dir(STATE.parent)
+
+def head():
+    if not REPLAY.exists() or not REPLAY.stat().st_size:
+        return "0" * 64
+    return json.loads(REPLAY.read_text().splitlines()[-1])["hash"]
+
+def append(kind, data):
+    REPLAY.parent.mkdir(parents=True, exist_ok=True)
+    seq = sum(1 for _ in REPLAY.open()) if REPLAY.exists() else 0
+    prev = head()
+    rec = {"seq": seq, "prev": prev, "kind": kind, "data": data}
+    rec["hash"] = hashlib.sha256((prev + canon(rec)).encode()).hexdigest()
+    with REPLAY.open("a") as f:
+        f.write(canon(rec) + "\n")
+    return rec["hash"]
+
+def path(kind):
+    return LEDGER / f"{kind}.tsv"
+
+def rows(kind):
+    p = path(kind)
+    if not p.exists():
+        return []
+    return [ln.split("\t") for ln in p.read_text().splitlines()[1:] if ln.strip()]
+
+def die(msg, code=65):
+    print(f"[FAIL] {msg}", file=sys.stderr)
+    sys.exit(code)
+
+def add(kind, row):
+    if kind not in HEADERS:
+        die(f"unknown ledger {kind}; known: {', '.join(sorted(HEADERS))}")
+    f = row.split("|")
+    if kind == "fmea":
+        if len(f) != 8:
+            die("fmea needs id|failure|S|O|D|detect|mitigate|residual")
+        try:
+            rpn = int(f[2]) * int(f[3]) * int(f[4])
+        except ValueError:
+            die("S, O, D must be integers")
+        f = f[:5] + [str(rpn)] + f[5:] + [""]
+    if kind == "invariants":
+        if len(f) == 6:
+            f.append("")
+    want = len(HEADERS[kind])
+    if len(f) != want:
+        die(f"{kind} needs {want} fields, got {len(f)}")
+    for idx, val in enumerate(f):
+        if "\t" in val or "\n" in val or "\r" in val:
+            die(f"{kind} field {idx} contains forbidden control character")
+        if re.search(r"<[^>]+>", val):
+            die(f"{kind} field {idx} contains placeholder token: {val!r}")
+    if not f[0].strip():
+        die(f"{kind} id (field 0) must not be empty")
+    existing_ids = {r[0] for r in rows(kind) if r}
+    if f[0] in existing_ids:
+        die(f"duplicate id {f[0]!r} in ledger {kind}")
+    if not path(kind).exists():
+        path(kind).write_text("\t".join(HEADERS[kind]) + "\n")
+    with path(kind).open("a") as fh:
+        fh.write("\t".join(f) + "\n")
+    append("ledger.add", {"ledger": kind, "id": f[0]})
+
+def sign(kind, rid, text):
+    p = path(kind)
+    if not p.exists():
+        die(f"no ledger {kind}")
+    lines = p.read_text().splitlines()
+    col = HEADERS[kind].index("signoff")
+    hit = 0
+    for i, ln in enumerate(lines[1:], 1):
+        f = ln.split("\t")
+        if f[0] == rid:
+            while len(f) < len(HEADERS[kind]):
+                f.append("")
+            f[col] = text
+            lines[i] = "\t".join(f)
+            hit += 1
+    if not hit:
+        die(f"{kind}/{rid} not found")
+    p.write_text("\n".join(lines) + "\n")
+    append("ledger.sign", {"ledger": kind, "id": rid})
+
+def blocking(gate=None):
+    s = state()
+    g, out = (gate if gate is not None else s["gate"]), []
+    if g == "G0":
+        for r in rows("unknowns"):
+            if len(r) > 2 and r[2] == "BLOCKING" and not (len(r) > 4 and r[4]):
+                out.append(f"unresolved BLOCKING unknown {r[0]}")
+    if g == "G1":
+        if not rows("budgets"):
+            out.append("no budgets declared")
+        for r in rows("budgets"):
+            try:
+                float(r[2])
+            except (IndexError, ValueError):
+                out.append(f"budget {r[0]} ceiling not numeric")
+        if not rows("adr"):
+            out.append("no ADRs")
+        for r in rows("adr"):
+            if len(r) > 2 and r[2] == "ONE-WAY" and not (len(r) > 7 and r[7]):
+                out.append(f"one-way door {r[0]} has no expiry")
+    if g == "G2":
+        if not rows("tb"):
+            out.append("no trust boundaries (tb) declared")
+        if not rows("fmea"):
+            out.append("no FMEA entries declared")
+        if not rows("invariants"):
+            out.append("no invariants declared")
+        for r in rows("invariants"):
+            if any(re.search(r"<[^>]+>", col) for col in r):
+                out.append(f"invariant {r[0]} contains placeholder token")
+        for r in rows("tb"):
+            if not r[0].startswith("TB-"):
+                out.append(f"boundary {r[0]} not numbered TB-n")
+            if len(r) < 5 or not r[4]:
+                out.append(f"boundary {r[0]} has no validation obligation")
+        for r in rows("fmea"):
+            try:
+                s_, rpn = int(r[2]), int(r[5])
+            except (IndexError, ValueError):
+                out.append(f"fmea {r[0]} malformed")
+                continue
+            gated = s_ >= 9 or rpn >= 200
+            mitigated = (len(r) > 7 and r[7]) or (len(r) > 9 and r[9])
+            if gated and not mitigated:
+                out.append(f"fmea {r[0]} (S={s_} RPN={rpn}) unmitigated and unsigned")
+    if g == "G3":
+        for r in rows("invariants"):
+            ok = (len(r) > 4 and r[4]) or (len(r) > 6 and r[6])
+            if not ok:
+                out.append(f"invariant {r[0]} has no falsifier and no sign-off")
+    if g == "G4":
+        k = rows("kill")
+        if len(k) < 3:
+            out.append(f"{len(k)} kill criteria, need 3")
+        for r in k:
+            if len(r) < 4 or not r[3]:
+                out.append(f"kill {r[0]} unevaluated")
+        if not rows("unmeasured") and not state().get("unmeasured_none"):
+            out.append("no UNMEASURED list (or run: xo flag unmeasured-none)")
+    if g == "G5":
+        rt = rows("redteam")
+        if len(rt) < 10:
+            out.append(f"{len(rt)} red-team findings, need 10")
+        for r in rt:
+            if len(r) < 4 or not r[3]:
+                out.append(f"red-team {r[0]} unresolved")
+        sc = rows("score")
+        if len(sc) != 5:
+            out.append(f"{len(sc)} self-score rows, need 5")
+        low = {r[1] for r in sc if len(r) > 2 and r[2] and int(r[2]) <= 2}
+        logged = {r[1] for r in rows("open") if len(r) > 2 and r[2]}
+        for d in sorted(low - logged):
+            out.append(f"score <= 2 on '{d}' missing from open items")
+    return out
+
+def verify():
+    bad = []
+    if REPLAY.exists():
+        prev, seq = "0" * 64, 0
+        for n, ln in enumerate(REPLAY.read_text().splitlines(), 1):
+            try:
+                rec = json.loads(ln)
+            except json.JSONDecodeError:
+                bad.append(f"malformed JSON at line {n}")
+                continue
+            if not isinstance(rec, dict) or not {"seq", "prev", "kind", "data", "hash"} <= set(rec):
+                bad.append(f"invalid record schema at line {n}")
+                continue
+            body = {k: v for k, v in rec.items() if k != "hash"}
+            if rec["seq"] != seq:
+                bad.append(f"seq gap at line {n}")
+            if rec["prev"] != prev:
+                bad.append(f"chain break at line {n}")
+            if hashlib.sha256((prev + canon(body)).encode()).hexdigest() != rec["hash"]:
+                bad.append(f"hash mismatch at line {n}")
+            prev, seq = rec["hash"], seq + 1
+    if MANIFEST.exists():
+        for ln in MANIFEST.read_text().splitlines():
+            digest, rel = ln.split("  ", 1)
+            p = BASE.parent / rel
+            if not p.exists():
+                bad.append(f"manifest: missing {rel}")
+            elif hashlib.sha256(p.read_bytes()).hexdigest() != digest:
+                bad.append(f"manifest: modified {rel}")
+    if bad:
+        for b in bad:
+            print(f"[FAIL] {b}", file=sys.stderr)
+        sys.exit(1)
+    print(f"[PASS] chain ok ({sum(1 for _ in REPLAY.open()) if REPLAY.exists() else 0} records)")
+
+def seal():
+    lines = []
+    for p in sorted(BASE.rglob("*")):
+        if p.is_file() and p.name != "manifest.sha256" and REPLAY not in p.parents and p != REPLAY:
+            lines.append(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(BASE.parent)}")
+    if pathlib.Path("CLAUDE.md").exists():
+        lines.append(f"{hashlib.sha256(pathlib.Path('CLAUDE.md').read_bytes()).hexdigest()}  CLAUDE.md")
+    MANIFEST.write_text("\n".join(lines) + "\n")
+    append("seal", {"files": len(lines)})
+    print(f"[PASS] sealed {len(lines)} files")
+
+def hook(name):
+    if not sys.stdin.isatty():
+        raw = sys.stdin.read()
+        if raw.strip():
+            try:
+                payload = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                sys.stderr.write(f"xomega hook({name}): malformed JSON payload: {exc}\n")
+                if name == "pre-tool":
+                    print(json.dumps({"hookSpecificOutput": {
+                        "hookEventName": "PreToolUse", "permissionDecision": "deny",
+                        "permissionDecisionReason": "malformed hook payload (fail-closed)"}}))
+                    return
+                sys.exit(2)
+        else:
+            payload = {}
+    else:
+        payload = {}
+    s = state()
+    if name == "pre-tool":
+        tool = payload.get("tool_name", "")
+        fp = (payload.get("tool_input") or {}).get("file_path", "") or ""
+        # Control plane (.xomega/bin, hooks, state, replay, .claude, CLAUDE.md) is immutable to ordinary tool writes.
+        writable = fp.startswith(".xomega/ledger/") and fp.endswith(".tsv") and ".." not in pathlib.PurePosixPath(fp).parts
+        if tool in ("Write", "Edit", "MultiEdit", "NotebookEdit") and not writable and s["gate"] in ("G0", "G1", "G2"):
+            print(json.dumps({"hookSpecificOutput": {
+                "hookEventName": "PreToolUse", "permissionDecision": "deny",
+                "permissionDecisionReason": f"gate {s['gate']}: no source writes before G3. Log design in xo ledger instead."}}))
+            return
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow"}}))
+    elif name == "post-tool":
+        append("tool", {"tool": payload.get("tool_name", ""), "path": (payload.get("tool_input") or {}).get("file_path", ""), "gate": s["gate"]})
+    elif name == "session-start":
+        b = blocking()
+        ctx = f"xomega gate={s['gate']}. " + ("Blocked by: " + "; ".join(b) if b else "Gate clear; advance with `xo gate enter`.")
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": ctx}}))
+    elif name == "stop":
+        try:
+            b = blocking()
+        except Exception as exc:
+            sys.stderr.write(f"xomega stop blocked: state/ledger error: {exc}\n")
+            sys.exit(2)
+        if s.get("gate") == "SEALED" and not b:
+            return
+        msg = "not SEALED" if not b else "; ".join(b)
+        sys.stderr.write(f"xomega stop blocked: gate={s.get('gate')} ({msg})\n")
+        sys.exit(2)
+
+def main(argv):
+    if not argv:
+        die("usage: xo <gate|ledger|sign|verify|seal|flag|hook|status>")
+    cmd, rest = argv[0], argv[1:]
+    if cmd == "status":
+        s = state()
+        print(f"gate: {s['gate']}")
+        for kind in HEADERS:
+            print(f"  {kind}: {len(rows(kind))}")
+        b = blocking()
+        print("blockers: none" if not b else "blockers:\n  - " + "\n  - ".join(b))
+    elif cmd == "gate":
+        if len(rest) < 2 or rest[0] != "enter":
+            die("usage: xo gate enter <GATE>")
+        s, target = state(), rest[1].upper()
+        i = GATES.index(s["gate"])
+        if target not in GATES:
+            die(f"unknown gate {target}")
+        if GATES.index(target) != i + 1:
+            die(f"expected {GATES[i + 1]}, got {target}")
+        b = blocking(target)
+        if b:
+            die(f"unmet preconditions for {target}:\n  - " + "\n  - ".join(b))
+        append("gate.enter", {"from": s["gate"], "to": target})
+        s["gate"] = target
+        put_state(s)
+        print(f"[PASS] {GATES[i]} -> {target}")
+        if target == "SEALED":
+            seal()
+    elif cmd == "ledger":
+        if rest and rest[0] == "ls":
+            for r in rows(rest[1]):
+                print("\t".join(r))
+        elif len(rest) >= 3 and rest[0] == "add":
+            add(rest[1], rest[2])
+        else:
+            die("usage: xo ledger add <kind> '<a|b|c...>' | xo ledger ls <kind>")
+    elif cmd == "sign":
+        if len(rest) < 3:
+            die("usage: xo sign <kind> <id> 'owner|date|reason|reopen'")
+        sign(rest[0], rest[1], rest[2])
+    elif cmd == "verify":
+        verify()
+    elif cmd == "seal":
+        seal()
+    elif cmd == "flag":
+        s = state()
+        if rest[:1] == ["unmeasured-none"]:
+            s["unmeasured_none"] = True
+            put_state(s)
+            append("flag", {"unmeasured_none": True})
+    elif cmd == "hook":
+        hook(rest[0] if rest else "")
+    else:
+        die(f"unknown command {cmd}")
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

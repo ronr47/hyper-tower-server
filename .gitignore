@@ -37,3 +37,53 @@ native_high_performance/native_high_performance
 /topo_pinhole_consumer
 /topology_tui_engine
 /libtopology_tui.a
+
+# MA'AT sovereign toolchain: build outputs and run artifacts
+/maat-sovereign/arena_pulse
+/maat-sovereign/memlane
+/maat-sovereign/nvflow
+/maat-sovereign/ipcproof
+/maat-sovereign/run.*/
+/maat-sovereign/audit.*/
+/maat_audit_report/
+
+# Local build outputs and run artifacts (untracked-file triage 2026-12-21)
+/arena_watch
+/ring_pump
+*.bak*
+.bastion.seal.bak-*
+/audit/
+/superpc_audit_out/
+/repository.sha256
+maat_cognitive_kernel/target/
+
+# Local probe/gate binaries
+arena_pulse_probe
+ingress_gateway
+sforge-loop
+sforge_gate_cli
+.agent_history.json
+aletheia-ring/target/
+aletheia-ring/Cargo.lock
+data/
+*.db-wal
+*.db-shm
+systemd/*.rendered
+*.log
+.claude/shim_req.log
+.claude/shim_body.log
+!bin/
+!bin/claude-shim.py
+!systemd/
+!systemd/claudeshim.service
+!systemd/llama-qwen.service
+
+c-tools/build/
+
+# tools/superpc compiled binaries
+tools/superpc/silicon_hud
+tools/superpc/arena_bench
+tools/superpc/shm_ring_xray
+
+__pycache__/
+*.pyc
