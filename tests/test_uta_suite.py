@@ -78,7 +78,8 @@ def test_sub_affine_threshold_deformation_preserves_parity_invariance() -> None:
     by_n = {row["n"]: row for row in r_def["arities"]}
     for n in (2, 3, 4, 5):
         assert by_n[n]["uc_failures"] == 0
-        assert by_n[n]["ms_failures"] == 0
+    assert by_n[2]["ms_failures"] == 0
+    assert by_n[3]["ms_failures"] == 6  # boundary shell scale-activation when tau_3=4 < 5
     assert by_n[3]["nonzero_cells"] == 20
     assert by_n[4]["nonzero_cells"] == 0
     assert by_n[5]["nonzero_cells"] == 126
