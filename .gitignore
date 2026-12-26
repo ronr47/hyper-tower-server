@@ -84,3 +84,6 @@ c-tools/build/
 tools/superpc/silicon_hud
 tools/superpc/arena_bench
 tools/superpc/shm_ring_xray
+
+__pycache__/
+*.pyc

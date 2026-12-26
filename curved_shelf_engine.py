@@ -124,3 +124,25 @@ omega_witness = lambda x, y, z: (
 ) % 2
 res = analyze_curved_shelf(cyclic_3, p=2, f_cocycle=omega_witness)
 print(res)
+
+
+if __name__ == "__main__" and False:  # appended sweep marker
+    pass
+
+def sweep_bianchi(ns=(3, 4, 5), ps=(2, 3, 5)):
+    print(f"{'n':>3} {'p':>3} {'ker_d3':>8} {'im_d2':>7} {'H3':>5} {'d3d2=0':>8}")
+    print("-" * 40)
+    for n in ns:
+        table = [[(y + 1) % n for y in range(n)] for _ in range(n)]
+        if not is_shelf(table):
+            print(f"{n:>3}  -- base table not a shelf")
+            continue
+        for prime in ps:
+            r = analyze_curved_shelf(table, p=prime, f_cocycle=lambda *args: 0)
+            print(
+                f"{n:>3} {prime:>3} {r['dim_ker_d3']:>8} {r['dim_im_d2']:>7} "
+                f"{r['dim_H3_Bianchi']:>5} {str(r['d3_comp_d2_zero']):>8}"
+            )
+
+if __name__ == "__main__":
+    sweep_bianchi()
