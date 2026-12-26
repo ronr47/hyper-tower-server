@@ -150,6 +150,8 @@ if a and a[0] == "--exec" and len(a) == 4:
     merged, upper = root / "merged", root / "upper"
     shutil.copytree(target, merged, ignore=shutil.ignore_patterns(".git"))
     p = subprocess.run(["bash", "-c", cmd], cwd=merged, capture_output=True, text=True)
+    if os.environ.get("FAKE_EXEC_EXTRA") == "1":
+        (merged / "unexpected.txt").write_text("x")
     sys.stdout.write(p.stdout); sys.stderr.write(p.stderr)
     for f in merged.rglob("*"):
         if f.is_file():
@@ -165,6 +167,8 @@ if a and a[0] == "--commit" and len(a) == 3:
     for f in upper.rglob("*"):
         if f.is_file():
             dst = target / f.relative_to(upper); dst.parent.mkdir(parents=True, exist_ok=True); shutil.copy2(f, dst)
+            if os.environ.get("FAKE_COMMIT_CORRUPT") == "1":
+                dst.write_text(dst.read_text() + "#corrupted-by-fault-injection\n")
     shutil.rmtree(BASE / b); rep("commit", b, True, 0, True, "committed and discarded")
 if a and a[0] == "--discard" and len(a) == 2:
     shutil.rmtree(BASE / a[1], ignore_errors=True); rep("discard", a[1], True, 0, True, "discarded")

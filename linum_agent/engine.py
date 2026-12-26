@@ -3,20 +3,19 @@ operator approval (promotion) and rejection (verified rollback)."""
 
 from __future__ import annotations
 
-import json
-import os
 import threading
 import time
 import uuid
 from collections import deque
 from pathlib import Path
-from typing import Deque, Dict, List, Optional
+from typing import Deque, Dict, Iterable, List, Optional
 
-from . import gates
+from . import promotion
 from .admission import AdmissionDecision, ProviderSpec, live_admission
 from .agents import Agent
 from .config import Settings
 from .fsm import StateStore, recover_interrupted, transition_task
+from .intent import compile_intent
 from .ledger import AuditLedger
 from .models import ALL_AGENTS, AgentId, TaskRecord, TaskState
 from .scheduler import InferenceGate
@@ -79,13 +78,20 @@ class SovereignEngine:
         return []
 
     # ---- tasks --------------------------------------------------------------------
-    def create_task(self, title: str, prompt: str, scope: List[str]) -> TaskRecord:
+    def create_task(self, title: str, prompt: str, scope: Iterable[str] = (), criteria: Iterable[str] = (),
+                    max_repairs: Optional[int] = None, max_tokens_per_call: Optional[int] = None) -> TaskRecord:
+        """L01: compile the operator request into a hashed IntentContract, then persist the task.
+        Raises IntentValidationError (nothing persisted) when the request cannot compile safely."""
+        contract = compile_intent(title, prompt, explicit_scope=scope, acceptance_criteria=criteria,
+                                  max_repairs=self.settings.max_repair_rounds if max_repairs is None else max_repairs,
+                                  max_tokens_per_call=max_tokens_per_call, repo_root=self.settings.repo_root)
         task = TaskRecord(task_id=f"task_{uuid.uuid4().hex[:12]}", run_id=f"run_{uuid.uuid4().hex[:12]}",
-                          title=title.strip()[:200], prompt=prompt.strip()[:8000], target_paths=list(scope),
-                          max_repair_rounds=self.settings.max_repair_rounds)
+                          title=contract.task_title, prompt=contract.goal, target_paths=list(contract.scope_paths),
+                          max_repair_rounds=contract.max_repairs, intent=contract.to_dict(),
+                          contract_hash=contract.contract_hash)
         self.store.save(task)
         self.ledger.append("task_created", {"run_id": task.run_id, "task_id": task.task_id, "title": task.title,
-                                            "scope": task.target_paths})
+                                            "scope": task.target_paths, "contract": contract.to_dict()})
         return task
 
     def recover(self) -> List[str]:
@@ -132,61 +138,10 @@ class SovereignEngine:
         return task
 
     def approve(self, task_id: str, operator: str, candidate_hash: str) -> TaskRecord:
-        """L12: promote only the exact candidate the operator named, after every binding re-checks."""
-        task = self.store.load(task_id)
-        if task.state != TaskState.AWAITING_OPERATOR_APPROVAL:
-            raise RuntimeError(f"{task_id} is {task.state.value}, not awaiting approval")
-        if candidate_hash != task.candidate_hash:
-            raise RuntimeError("approval names a different candidate hash; refusing")
-        txn = self._txn(task)
-        if txn.baseline(task.baseline_files) != task.baseline_files:
-            return self._refuse(task, TaskState.BLOCKED, "repository scope changed since baseline")
-        try:
-            files = txn.read_staged(task.candidate_files)
-        except (ValueError, OSError) as exc:
-            return self._refuse(task, TaskState.FAILED, f"staged candidate unverifiable: {exc}")
-        findings = gates.candidate_findings(self.settings.repo_root, task.target_paths, files)
-        if findings:
-            task.security_findings = findings
-            return self._refuse(task, TaskState.BLOCKED, f"deterministic gate at promotion: {'; '.join(findings)}")
-        problems = gates.manifest_problems(task)
-        if problems or gates.manifest_hash(task) != task.candidate_manifest_hash:
-            why = "; ".join(problems) or "manifest hash changed since review"
-            return self._refuse(task, TaskState.BLOCKED, f"candidate manifest invalid: {why}")
-        rec = {"task_id": task_id, "transaction_id": task.transaction_id, "operator": operator,
-               "candidate_hash": candidate_hash, "manifest_hash": task.candidate_manifest_hash}
-        path = self.settings.approvals_dir / f"{task_id}.json"
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(rec, fh)
-        self.ledger.append("operator_approval", rec)
-        res = txn.promote(task.branch_id + "-promote", files, task.candidate_files)
-        self.ledger.append("promotion", {"task_id": task_id, "transaction_id": task.transaction_id,
-                                         "exit_code": res.exit_code, "report": res.report,
-                                         "stderr_tail": res.stderr[-2000:]})
-        if res.ok:
-            task.operator_approved = True
-            dis = self.specsh.discard(task.branch_id)  # the build/test branch is spent once promoted
-            gone = not (self.specsh.branch_base / task.branch_id).exists()
-            self.ledger.append("branch_cleanup", {"task_id": task_id, "branch": task.branch_id,
-                                                  "discard_exit": dis.exit_code, "branch_gone": gone})
-            return self._refuse(task, TaskState.COMMITTED,
-                                "operator approved; specsh --commit applied; post-promotion sha256 verified; "
-                                f"exec branch cleaned={gone}")
-        reason = "sandbox unavailable" if not res.sandbox_ok else f"promotion failed exit={res.exit_code}"
-        return self._refuse(task, TaskState.BLOCKED if not res.sandbox_ok else TaskState.FAILED, reason)
+        return promotion.approve(self, task_id, operator, candidate_hash)
 
     def reject(self, task_id: str, operator: str) -> TaskRecord:
-        task = self.store.load(task_id)
-        res, verified, detail = self._txn(task).rollback(task.branch_id, task.baseline_files)
-        task.rollback_verified = verified
-        self.ledger.append("rollback", {"task_id": task_id, "operator": operator, "verified": verified,
-                                        "detail": detail, "exit_code": res.exit_code})
-        if verified:
-            transition_task(self.store, task, TaskState.ROLLED_BACK, f"operator {operator} rejected; {detail}")
-        else:
-            self.store.save(task)
-        return task
+        return promotion.reject(self, task_id, operator)
 
     def state_path(self) -> Path:
         return self.settings.state_dir

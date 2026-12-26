@@ -94,3 +94,30 @@ Layer-by-layer status is in `ARCHITECTURE.md`.
 | Live suite, real qwen3-8b on :18080 plus specsh | `LINUM_LIVE=1 SPECSH_BIN=~/.cargo/bin/specsh python3 -m unittest linum_agent.tests.test_live -v` | Ran 3, OK in 256.6 s, then approved and COMMITTED |
 | Token count matches the server | `/apply-template` + `/tokenize` against `usage.prompt_tokens` | 36 = 36 (MEASURED) |
 | Live streamed throughput | 6 agent calls | 4.9–6.0 tok/s, 3.2–10.1 s per call (MEASURED; the host was also running the job) |
+
+## Increment 3: L01 intent, L14 sessions, verified post-commit restore, F1–F8 cockpit (branch claude/linum-increment-3)
+
+**Operator-authored modules.** `intent.py`, `session.py` and their tests were added exactly as provided, and the provided tests pass. Review then found these defects, all fixed with regression tests:
+
+- **intent.py: inferred scope silently rewrote paths.**
+  - `../etc/passwd` became `etc/passwd`.
+  - A URL became write scope.
+  - `.claude/…` and `.git/…` lost their leading dot, so they bypassed the forbidden-part check.
+  - An empty scope compiled and then BLOCKED later in the pipeline.
+- **session.py: redaction was wrong in both directions.**
+  - Substring key matching redacted `author`, `max_tokens_per_call` and `prompt_tokens`.
+  - Seven fields were never sanitized.
+  - Imports were not type-, size- or path-validated.
+- **Promotion (pre-existing).**
+  - A failed post-commit hash check left the repository changed.
+  - Upper-dir and post-commit mismatches were misreported as "sandbox unavailable".
+
+| Check | Command or test | Result |
+|---|---|---|
+| All fixture tests | `python3 -m unittest discover -s linum_agent/tests -t . -p 'test_*.py'` | 57 run, OK (3 live tests skipped without LINUM_LIVE) |
+| Mutation: baseline restore made a no-op | `restore_baseline_files` returns success without restoring | Caught |
+| Mutation: 65 reported as a sandbox outage | Empty report on upper-dir mismatch | Caught (BLOCKED instead of FAILED) |
+| Real curses cockpit in a pty | F1–F8 keys then `q`, at 100x30 and 50x20 | exit 0, no traceback |
+| CLI, end to end | `submit` (inferred scope), rejected intent, `session export/migrate/import`, tampered import, `cockpit --headless` | As expected: rc 2 on rejection or tampering, 0600 bundle, no system prompts in it |
+| Live suite, qwen3-8b on :18080 plus specsh | `LINUM_LIVE=1 SPECSH_BIN=~/.cargo/bin/specsh python3 -m unittest linum_agent.tests.test_live -v` | Ran 3, OK in 250.3 s; 5/5 PASS; approved, then COMMITTED; `/tmp/specsh` empty afterwards (branch cleanup verified live) |
+| Live streamed throughput | 6 agent calls | 9.5–10.1 tok/s, 1.9–5.8 s per call (MEASURED) |

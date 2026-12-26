@@ -7,27 +7,15 @@ from __future__ import annotations
 import uuid
 from typing import Any, Dict, List, Optional
 
-from . import gates, prompts, tribunal
+from . import candidate, gates, prompts, tribunal
 from .agents import AgentError, parse_json_object
+from .flow import Repair, Stop
 from .fsm import ALLOWED_TRANSITIONS, transition_task
 from .models import ALL_AGENTS, AgentId, TaskState
-from .review import stale_reviews
 from .tools import ToolDispatcher, ToolResult
 from .txn import digest_map, git_head, sha256_file
 
 S = TaskState
-
-
-class Stop(Exception):
-    def __init__(self, state: TaskState, reason: str) -> None:
-        super().__init__(reason)
-        self.state, self.reason = state, reason
-
-
-class Repair(Exception):
-    def __init__(self, objections: List[str]) -> None:
-        super().__init__("; ".join(objections))
-        self.objections = objections
 
 
 class Pipeline:
@@ -64,6 +52,9 @@ class Pipeline:
         return res
 
     def ask(self, agent: AgentId, prompt: str, max_tokens: Optional[int] = None) -> Dict[str, Any]:
+        cap = (self.t.intent or {}).get("max_tokens_per_call")
+        if cap:
+            max_tokens = min(max_tokens or cap, cap)
         try:
             res = self.e.agents[agent].ask(prompt, max_tokens)
         except AgentError as exc:
@@ -107,7 +98,7 @@ class Pipeline:
         return files
 
     def plan_stage(self, files: Dict[str, Optional[str]]) -> None:
-        obj = self.ask(AgentId.ARCHITECT, prompts.plan_prompt(self.t.title, self.t.prompt, self.t.target_paths,
+        obj = self.ask(AgentId.ARCHITECT, prompts.plan_prompt(self.t.title, prompts.requirement(self.t), self.t.target_paths,
                                                               self.evidence["listing"], files))
         if not isinstance(obj.get("plan"), str) or not obj["plan"].strip():
             raise Stop(S.BLOCKED, "A01_ARCHITECT returned no usable plan (malformed response)")
@@ -133,30 +124,7 @@ class Pipeline:
                 self.go(S.IMPLEMENTING, f"repair round {self.t.repair_round}: {'; '.join(objections)[:300]}")
 
     def one_round(self, files: Dict[str, Optional[str]], objections: List[str]) -> None:
-        obj = self.ask(AgentId.ENGINEER, prompts.implement_prompt(self.t.title, self.t.prompt, self.plan, files,
-                                                                  objections), max_tokens=3000)
-        proposed = obj.get("files")
-        if not isinstance(proposed, list) or not proposed:
-            raise Repair(["A02_ENGINEER response malformed: no files[] array"])
-        self.tools.candidate = {}
-        for item in proposed:
-            if not isinstance(item, dict):
-                raise Repair(["files[] entry is not an object"])
-            extra = {}
-            if self.t.baseline_files.get(str(item.get("path"))):
-                extra["expected_sha256"] = self.t.baseline_files[str(item.get("path"))]
-            r = self.tool("propose_patch", path=item.get("path"), content=item.get("content"), **extra)
-            if not r.ok:
-                if r.blocked_reason == "source_hash_mismatch":
-                    raise Stop(S.BLOCKED, r.stderr)
-                raise Repair([f"patch rejected: {r.stderr}"])
-        self.set_candidate()
-        findings = gates.candidate_findings(self.e.settings.repo_root, self.t.target_paths, self.tools.candidate)
-        self.t.security_findings = findings
-        if findings:
-            self.e.ledger.append("security_gate", {"task_id": self.t.task_id, "candidate": self.t.candidate_hash,
-                                                   "findings": findings})
-            raise Repair([f"deterministic gate (not overridable by votes): {f}" for f in findings])
+        candidate.propose(self, files, objections)
         self.go(S.SNAPSHOT_VERIFICATION, f"candidate {self.t.candidate_hash[:12]} staged; gates clean")
         snap = self.tool("verify_snapshot")
         self.t.snapshot_receipt, self.t.snapshot_verified = snap.stdout, snap.ok
@@ -182,19 +150,6 @@ class Pipeline:
                                                     "manifest_hash": self.t.candidate_manifest_hash})
         note = self.tool("request_operator_approval", summary=self.t.title).stderr
         self.go(S.AWAITING_OPERATOR_APPROVAL, f"{note} manifest={self.t.candidate_manifest_hash}")
-
-    def set_candidate(self) -> None:
-        staged = self.txn.stage(self.tools.candidate)
-        new_hash = digest_map(dict(staged), self.t.baseline_hash)
-        if new_hash != self.t.candidate_hash and self.t.reviews:
-            stale = stale_reviews(self.t.reviews, self.t.baseline_hash, new_hash)
-            self.e.ledger.append("reviews_invalidated", {"task_id": self.t.task_id, "count": len(stale),
-                                                         "old_candidate": self.t.candidate_hash,
-                                                         "new_candidate": new_hash})
-            self.t.reviews = []
-        if new_hash != self.t.candidate_hash:
-            self.t.build_evidence, self.t.test_evidence, self.t.candidate_manifest_hash = {}, {}, ""
-        self.t.candidate_files, self.t.candidate_hash = dict(staged), new_hash
 
     def exec_stage(self, tool: str, label: str) -> None:
         res = self.tool(tool)
