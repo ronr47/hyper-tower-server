@@ -27,7 +27,7 @@ class StasheffUTATower:
         if a.norm() + b.norm() < self.tau2:
             return Undefined(f"m2_threshold_fail: {a.norm()}+{b.norm()} < {self.tau2}")
         c1 = (a.x * b.y).shift(-2)
-        c2 = ((a.x * b.y) + (a.y * b.x)).shift(-2)
+        c2 = ((a.x * b.y) - (a.y * b.x)).shift(-2)
         return Vec2(c1, c2)
 
     def m_n(self, args: Tuple[Vec2, ...]) -> Result:
@@ -138,9 +138,11 @@ class StasheffUTATower:
 
 
 def main() -> int:
-    tower = StasheffUTATower(p=2, tau2=3, delta2=1)
-    report = tower.verify_tower(max_arity=6)
-    print(json.dumps(report, indent=2))
+    t2 = StasheffUTATower(p=2, tau2=3, delta2=1)
+    r2 = t2.verify_tower(max_arity=6)
+    t3 = StasheffUTATower(p=3, tau2=3, delta2=1)
+    r3 = t3.verify_tower(max_arity=5)
+    print(json.dumps({"char_2_tower": r2, "char_3_tower": r3}, indent=2))
     return 0
 
 
