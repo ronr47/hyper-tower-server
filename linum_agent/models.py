@@ -122,3 +122,10 @@ class TaskRecord:
     transitions: List[TransitionRecord] = field(default_factory=list)
     reviews: List[ReviewRecord] = field(default_factory=list)
     artifacts: Dict[str, Any] = field(default_factory=dict)
+    transaction_id: str = ""
+    snapshot_hash: str = ""
+    tool_permissions: List[str] = field(default_factory=list)
+    build_evidence: Dict[str, Any] = field(default_factory=dict)
+    test_evidence: Dict[str, Any] = field(default_factory=dict)
+    security_findings: List[str] = field(default_factory=list)
+    candidate_manifest_hash: str = ""
